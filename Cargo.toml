@@ -1,0 +1,10 @@
+[package]
+name = "sans-ai-rust"
+version = "0.2.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+getrandom = "0.2"
+unicode-segmentation = "1.12"
+regex = "1"
