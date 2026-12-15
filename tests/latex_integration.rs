@@ -56,6 +56,7 @@ See section \ref{sec:test}.
     let text = Command::new("pdftotext").arg(p.0.join("first.pdf")).arg("-").output().unwrap();
     success(&text);
     let text = String::from_utf8(text.stdout).unwrap();
+    assert!(a.contains("Extraction audit: PASS"), "{a}");
     assert!(text.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)), "{text}");
     for phrase in ["Bonjour Québec", "Included paragraph.", "Bold", "Italic", "Hello"] {
         assert!(!text.contains(phrase), "plaintext leaked: {phrase}");
@@ -105,6 +106,25 @@ See section \ref{sec:test}.
         .output().unwrap();
     assert!(!failed.status.success());
     assert!(!p.0.join("fail-closed.pdf").exists());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Python alias dependency preflight"));
+    // A helper that exits successfully but copies the original searchable
+    // PDF must also fail closed, not merely pass the font embedding check.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = p.0.join("fake-python");
+        fs::write(&fake, "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\ncp \"$2\" \"$3\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let bypass = Command::new(env!("CARGO_BIN_EXE_sans-ai-rust"))
+            .current_dir(&p.0)
+            .env("SANS_AI_PYTHON", &fake)
+            .args(["regular", "main document.tex", ".", "--pdf", "bypass.pdf"])
+            .output().unwrap();
+        assert!(!bypass.status.success());
+        assert!(!p.0.join("bypass.pdf").exists());
+        let stderr = String::from_utf8_lossy(&bypass.stderr);
+        assert!(stderr.contains("extracted no aliases"), "{stderr}");
+    }
     assert!(!cli(&p, "main document.tex", "first.pdf").status.success());
     fs::write(p.0.join("broken.tex"), r"\documentclass{article}\begin{document}\UndefinedCommand\end{document}").unwrap();
     assert!(!cli(&p, "broken.tex", "broken.pdf").status.success());

@@ -208,6 +208,13 @@ fn encode(config: Config) -> Result<(), Box<dyn Error>> {
         println!("Variation: {}", result.variation);
         println!("Embedded generated fonts: {}", result.embedded_fonts.join(", "));
         println!("Extraction mode: {}", if config.searchable { "searchable Unicode" } else { "PUA aliases (generated fonts)" });
+        if let Some(audit) = result.extraction_audit {
+            println!("Extraction audit: PASS ({} private-use characters)", audit.private_use_characters);
+            println!("Other extracted non-whitespace characters: {}", audit.other_non_whitespace_characters);
+            if audit.other_non_whitespace_characters > 0 {
+                eprintln!("Warning: text from other fonts or content may remain extractable; this is not OCR protection.");
+            }
+        }
         return Ok(());
     }
     let text = fs::read_to_string(&config.input)?;
