@@ -145,7 +145,7 @@ Use the matching TTF created by the previous workflow. Substitute its actual fil
 
 ```bash
 ./target/release/sans-ai-rust sans input.txt preview \
-    --reuse-font preview/SansAI<VARIATION_ID>Sans.ttf \
+    --reuse-font "preview/SansAI<VARIATION_ID>Sans.ttf" \
     --pdf reused.pdf
 ```
 
