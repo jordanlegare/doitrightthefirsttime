@@ -73,3 +73,154 @@ pub(crate) fn build(bytes:&[u8],mut order:Vec<(usize,u32)>,r:&mut impl Random)->
     let o=tables.get_mut(b"OS/2").unwrap();w16(o,64,pairs[0].0 as i32);w16(o,66,pairs.last().unwrap().0.min(65535) as i32);
     for(tag,v)in [(*b"glyf",glyf),(*b"loca",loca),(*b"hmtx",hmtx),(*b"cmap",cmap(&pairs))]{tables.insert(tag,v);}sfnt(tables)
 }
+
+
+// LaTeX needs ordinary Unicode for line breaking, hyphenation and shaping.
+// Keep the cipher's actual glyph order, outlines, metrics and PUA mappings,
+// adding Unicode aliases only in a separate, typesetting-compatible font.
+pub(crate) fn latex_compatible(
+    bytes: &[u8], aliases: &BTreeMap<char, char>, family: &str, italic: bool,
+) -> Vec<u8> {
+    let mut tables = Tables::new();
+    for i in 0..u16at(bytes, 4) as usize {
+        let p = 12 + i * 16;
+        let tag: [u8; 4] = bytes[p..p + 4].try_into().unwrap();
+        let start = u32at(bytes, p + 8) as usize;
+        let size = u32at(bytes, p + 12) as usize;
+        tables.insert(tag, bytes[start..start + size].to_vec());
+    }
+    // Input is exclusively the freshly generated, trusted cipher font.
+    let original = &tables[b"cmap"];
+    let mut pairs = BTreeMap::new();
+    for i in 0..u16at(original, 2) as usize {
+        let p = u32at(original, 8 + i * 8) as usize;
+        if u16at(original, p) != 12 { continue; }
+        for j in 0..u32at(original, p + 12) as usize {
+            let q = p + 16 + 12 * j;
+            let start = u32at(original, q);
+            let end = u32at(original, q + 4);
+            let gid = u32at(original, q + 8);
+            for cp in start..=end {
+                pairs.insert(cp, gid + cp - start);
+            }
+        }
+        break;
+    }
+    for (&plain, &alias) in aliases {
+        let gid = pairs[&(alias as u32)];
+        pairs.insert(plain as u32, gid);
+    }
+    // Drop optional tables that may refer to the original template glyph
+    // order (GSUB, GPOS, kern, etc.). The generated outlines are unhinted.
+    tables.retain(|tag, _| matches!(tag,
+        b"OS/2" | b"cmap" | b"glyf" | b"head" | b"hhea" | b"hmtx" |
+        b"loca" | b"maxp" | b"name" | b"post" | b"gasp"));
+    let pairs: Vec<_> = pairs.into_iter().collect();
+    tables.insert(*b"cmap", cmap(&pairs));
+    let os2 = tables.get_mut(b"OS/2").unwrap();
+    w16(os2, 64, pairs[0].0 as i32);
+    w16(os2, 66, pairs.last().unwrap().0.min(65535) as i32);
+    // The font's name and PostScript identity must be unique per build.
+    // Retain copyright, trademark, license and other non-identity records.
+    let names = latex_names(&tables[b"name"], family, italic);
+    tables.insert(*b"name", names);
+    let post = tables.get_mut(b"post").unwrap();
+    post.resize(32, 0);
+    w32(post, 0, 0x00030000); // format 3: no stale glyph-name indices
+    w32(tables.get_mut(b"head").unwrap(), 8, 0);
+    sfnt(tables)
+}
+
+fn latex_names(original: &[u8], family: &str, italic: bool) -> Vec<u8> {
+    let start = u16at(original, 4) as usize;
+    let mut records: Vec<([u16; 4], Vec<u8>)> = Vec::new();
+    for i in 0..u16at(original, 2) as usize {
+        let p = 6 + i * 12;
+        let platform = u16at(original, p);
+        let encoding = u16at(original, p + 2);
+        let language = u16at(original, p + 4);
+        let id = u16at(original, p + 6);
+        if language >= 0x8000 || matches!(id, 1 | 2 | 3 | 4 | 6 | 16 | 17 | 18 | 20 | 21 | 22 | 25) {
+            continue;
+        }
+        let len = u16at(original, p + 8) as usize;
+        let offset = start + u16at(original, p + 10) as usize;
+        records.push(([platform, encoding, language, id], original[offset..offset + len].to_vec()));
+    }
+    let style = if italic { "Italic" } else { "Regular" };
+    let full = format!("{family} {style}");
+    for (id, value) in [(1, family), (2, style), (3, family), (4, &full), (6, family), (16, family), (17, style)] {
+        let encoded = value.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        records.push(([3, 1, 0x0409, id], encoded));
+    }
+    records.sort_by_key(|(key, _)| *key);
+    let start = 6 + 12 * records.len();
+    let mut result = vec![0; start];
+    w16(&mut result, 2, records.len() as i32);
+    w16(&mut result, 4, start as i32);
+    for (i, (key, value)) in records.into_iter().enumerate() {
+        let p = 6 + 12 * i;
+        for (j, v) in key.into_iter().enumerate() {
+            w16(&mut result, p + j * 2, v as i32);
+        }
+        let offset = result.len() - start;
+        w16(&mut result, p + 8, value.len() as i32);
+        w16(&mut result, p + 10, offset as i32);
+        result.extend(value);
+    }
+    result
+}
+
+#[cfg(test)]
+mod latex_tests {
+    use super::*;
+    use crate::{CipherFont, Style};
+
+    fn directory(bytes: &[u8], tag: &[u8; 4]) -> (usize, usize) {
+        for i in 0..u16at(bytes, 4) as usize {
+            let p = 12 + 16 * i;
+            if &bytes[p..p + 4] == tag {
+                return (u32at(bytes, p + 8) as usize, u32at(bytes, p + 12) as usize);
+            }
+        }
+        panic!("missing table");
+    }
+    fn glyph(bytes: &[u8], code: char) -> Option<u32> {
+        let (p, _) = directory(bytes, b"cmap");
+        let data = &bytes[p..];
+        for i in 0..u16at(data, 2) as usize {
+            let p = u32at(data, 8 + i * 8) as usize;
+            if u16at(data, p) != 12 { continue; }
+            for j in 0..u32at(data, p + 12) as usize {
+                let q = p + 16 + j * 12;
+                let lo = u32at(data, q);
+                let hi = u32at(data, q + 4);
+                if (lo..=hi).contains(&(code as u32)) {
+                    return Some(u32at(data, q + 8) + code as u32 - lo);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn latex_font_keeps_generated_glyphs_and_adds_unicode() {
+        for style in [Style::Regular, Style::Sans, Style::Italic] {
+            let font = CipherFont::from_code("0123-4567-89AB-CDEF-GHJK-MNPQ", style).unwrap();
+            let family = format!("{}TeX", font.family);
+            let ttf = latex_compatible(&font.ttf, font.aliases(), &family, style == Style::Italic);
+            for (&plain, &alias) in font.aliases() {
+                assert_eq!(glyph(&ttf, plain), glyph(&font.ttf, alias));
+                assert_eq!(glyph(&ttf, alias), glyph(&font.ttf, alias));
+                assert!(glyph(&ttf, plain).is_some());
+            }
+            for tag in [b"glyf", b"loca", b"hmtx"] {
+                let (a, n) = directory(&font.ttf, tag);
+                let (b, m) = directory(&ttf, tag);
+                assert_eq!(&font.ttf[a..a+n], &ttf[b..b+m]);
+            }
+            assert_eq!(checksum(&ttf), 0xB1B0AFBA);
+            assert_ne!(font.ttf, ttf);
+        }
+    }
+}
