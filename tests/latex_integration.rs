@@ -34,11 +34,16 @@ fn structured_latex_embeds_fresh_fonts_and_aliases_by_default() {
     fs::write(p.0.join("main document.tex"), r"\documentclass{article}
 \usepackage{amsmath}
 \usepackage{hyperref}
+\hypersetup{pdftitle={PlaintextMetadataMarker}}
 \begin{document}
 \tableofcontents
 \section{Bonjour Québec}\label{sec:test}
 Hello \textbf{Bold}, \textit{Italic}, \textsf{Sans}.
 \input{child.tex}
+\pdfextension literal direct {/Span << /ActualText (HiddenTextMarker) >> BDC}
+Visible sample.
+\pdfextension literal direct {EMC}
+
 See section \ref{sec:test}.
 \begin{tabular}{ll} One & Two \\ Three & Four \end{tabular}
 \[ E=mc^2 \]
@@ -67,6 +72,10 @@ See section \ref{sec:test}.
     assert!(decoded.contains("Bonjour Québec"), "{decoded}");
     assert!(decoded.contains("Included paragraph."), "{decoded}");
     assert!(decoded.contains("Bold"), "{decoded}");
+    assert!(!text.contains("HiddenTextMarker"), "{text}");
+    let metadata = Command::new("pdfinfo").arg(p.0.join("first.pdf")).output().unwrap();
+    success(&metadata);
+    assert!(!String::from_utf8_lossy(&metadata.stdout).contains("PlaintextMetadataMarker"));
     assert!(!decoded.contains("??"), "{decoded}");
 
     // A fixed variation keeps the glyph geometry identical. Searchable mode
@@ -98,33 +107,30 @@ See section \ref{sec:test}.
     }
     assert!(images > 0, "no rendered pages compared");
 
-    // A broken helper must fail closed rather than publish the Unicode PDF.
-    let failed = Command::new(env!("CARGO_BIN_EXE_sans-ai-rust"))
+    // Prove that the native implementation ignores legacy interpreter
+    // configuration, even if it names a nonexistent executable.
+    let native = Command::new(env!("CARGO_BIN_EXE_sans-ai-rust"))
         .current_dir(&p.0)
         .env("SANS_AI_PYTHON", p.0.join("nonexistent-python"))
-        .args(["regular", "main document.tex", ".", "--pdf", "fail-closed.pdf"])
+        .args(["regular", "main document.tex", ".", "--pdf", "native.pdf"])
         .output().unwrap();
-    assert!(!failed.status.success());
-    assert!(!p.0.join("fail-closed.pdf").exists());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("Python alias dependency preflight"));
-    // A helper that exits successfully but copies the original searchable
-    // PDF must also fail closed, not merely pass the font embedding check.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let fake = p.0.join("fake-python");
-        fs::write(&fake, "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\ncp \"$2\" \"$3\"\n").unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-        let bypass = Command::new(env!("CARGO_BIN_EXE_sans-ai-rust"))
-            .current_dir(&p.0)
-            .env("SANS_AI_PYTHON", &fake)
-            .args(["regular", "main document.tex", ".", "--pdf", "bypass.pdf"])
-            .output().unwrap();
-        assert!(!bypass.status.success());
-        assert!(!p.0.join("bypass.pdf").exists());
-        let stderr = String::from_utf8_lossy(&bypass.stderr);
-        assert!(stderr.contains("extracted no aliases"), "{stderr}");
-    }
+    success(&native);
+    assert!(String::from_utf8_lossy(&native.stdout).contains("Extraction audit: PASS"));
+
+    // A trusted document can override the driver's PDF compression settings.
+    // Unsupported intermediates must fail closed, not publish searchable text.
+    fs::write(p.0.join("compressed.tex"), r"\pdfvariable compresslevel=9
+\pdfvariable objcompresslevel=2
+\documentclass{article}
+\begin{document}
+Plaintext must not be published.
+\end{document}
+").unwrap();
+    let rejected = cli(&p, "compressed.tex", "rejected.pdf");
+    assert!(!rejected.status.success(), "unsupported compressed intermediate was published");
+    assert!(!p.0.join("rejected.pdf").exists());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Native PDF alias postprocessor failed"),
+        "{}", String::from_utf8_lossy(&rejected.stderr));
     assert!(!cli(&p, "main document.tex", "first.pdf").status.success());
     fs::write(p.0.join("broken.tex"), r"\documentclass{article}\begin{document}\UndefinedCommand\end{document}").unwrap();
     assert!(!cli(&p, "broken.tex", "broken.pdf").status.success());
