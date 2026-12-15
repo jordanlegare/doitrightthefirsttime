@@ -138,7 +138,7 @@ Ensure the executables are available on PATH. The generated TTFs are loaded
 by filename; system font installation is not required. For default alias mode,
 install Python 3 and run `python -m pip install -r requirements-latex.txt`.
 Set `SANS_AI_PYTHON` to the full interpreter path if necessary. The program
-uses `python3` by default on Unix and `python` on Windows. `--searchable`
+selects `SANS_AI_PYTHON` first, then an active `VIRTUAL_ENV`, then `.venv-latex` in the current working directory, and finally `python3` on Unix or `python` on Windows. It checks both imports before compiling; missing packages stop the build without publishing a PDF. `--searchable`
 requires no Python packages.
 
 ```sh
