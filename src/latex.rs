@@ -84,6 +84,43 @@ fn run(command: &mut Command, tool: &str, verbose: bool) -> Result<Output, Box<d
     Ok(result)
 }
 
+// Honour an explicit interpreter first, then an activated virtual environment
+// or the documented project-local virtual environment. Never install packages
+// implicitly or select an interpreter from the input document's directory.
+fn python_interpreter() -> Result<std::ffi::OsString, Box<dyn Error>> {
+    if let Some(explicit) = std::env::var_os("SANS_AI_PYTHON") {
+        if explicit.is_empty() {
+            return Err("SANS_AI_PYTHON must name a Python executable".into());
+        }
+        return Ok(explicit);
+    }
+    let executable = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
+    if let Some(active) = std::env::var_os("VIRTUAL_ENV") {
+        return Ok(PathBuf::from(active).join(executable).into_os_string());
+    }
+    let local = std::env::current_dir()?.join(".venv-latex").join(executable);
+    if local.is_file() {
+        return Ok(local.into_os_string());
+    }
+    Ok(if cfg!(windows) { "python".into() } else { "python3".into() })
+}
+
+fn preflight_python(verbose: bool) -> Result<std::ffi::OsString, Box<dyn Error>> {
+    let python = python_interpreter()?;
+    let result = run(Command::new(&python).args(["-c",
+        "from fontTools.ttLib import TTFont; from pypdf import PdfReader, PdfWriter"]),
+        "Python alias dependency preflight", verbose);
+    if let Err(e) = result {
+        return Err(format!(
+            "Default LaTeX alias mode requires fontTools and pypdf in the selected Python interpreter {:?}.\n\
+             Install them in a virtual environment: python -m pip install -r requirements-latex.txt\n\
+             Activate .venv-latex or set SANS_AI_PYTHON to that environment's Python executable.\n\
+             No PDF was published.\n{e}", python
+        ).into());
+    }
+    Ok(python)
+}
+
 fn driver(dir: &str, main: &str) -> String {
     // dir and main are generated ASCII names, never untrusted TeX input.
     // The source itself is copied unchanged. Run the engine from the source
@@ -159,6 +196,9 @@ pub fn render_with_mode(
         Some(code) => normalize_code(code)?,
         None => new_variation_code()?,
     };
+    // Detect a missing interpreter or module before generating fonts or
+    // invoking LuaLaTeX, so failed setup never leaves an intermediate PDF.
+    let python = if searchable { None } else { Some(preflight_python(verbose)?) };
     let work = Workspace::create(parent)?;
     let dir = work.0.file_name().and_then(|s| s.to_str()).ok_or("Invalid workspace name")?;
     let mut families = Vec::new();
@@ -216,8 +256,7 @@ pub fn render_with_mode(
         let target = work.0.join("aliased.pdf");
         fs::write(&helper, include_str!("latex_alias.py"))?;
         fs::write(&map, mapping)?;
-        let python = std::env::var_os("SANS_AI_PYTHON").unwrap_or_else(||
-            if cfg!(windows) { "python".into() } else { "python3".into() });
+        let python = python.as_ref().ok_or("Missing preflighted Python interpreter")?;
         run(Command::new(python).arg(&helper).arg(&original).arg(&target)
             .arg(&map).args(&embedded_fonts), "PDF alias postprocessor (Python)", verbose)?;
         let final_report = run(Command::new("pdffonts").arg(&target), "pdffonts", verbose)?;
