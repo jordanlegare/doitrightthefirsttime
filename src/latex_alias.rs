@@ -5,6 +5,7 @@ use regex::Regex;
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write as _};
 
 type Aliases = BTreeMap<char,char>;
+type CidMappings = BTreeMap<u16, Vec<u16>>;
 
 fn hex_bytes(s: &str) -> Result<Vec<u8>> {
     let hex = s.strip_prefix('<').and_then(|s| s.strip_suffix('>')).ok_or_else(|| bad("expected CMap hex string"))?;
@@ -43,7 +44,7 @@ fn add_mapping(entries: &mut BTreeMap<u16, Vec<u16>>, source: u16, dst: &[u8], a
 }
 
 /// Expand bfchar and both bfrange forms to canonical two-byte-CID entries.
-fn remap_cmap(data: &[u8], aliases: &Aliases) -> Result<Vec<u8>> {
+fn remap_cmap(data: &[u8], aliases: &Aliases) -> Result<(Vec<u8>, CidMappings)> {
     let text = std::str::from_utf8(data).map_err(|_| bad("non-UTF-8 generated CMap"))?;
     let text = text.lines().map(|line| line.split('%').next().unwrap_or("")).collect::<Vec<_>>().join("\n");
     let blocks = Regex::new(r"(?s)(\d+)\s+begin(bfchar|bfrange)\b(.*?)end(bfchar|bfrange)\b").expect("static regex");
@@ -101,18 +102,18 @@ fn remap_cmap(data: &[u8], aliases: &Aliases) -> Result<Vec<u8>> {
         return Err(bad("missing or unsupported generated CMap blocks"));
     }
     let mut out = String::from("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /SansAIAliases def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
-    let entries = entries.into_iter().collect::<Vec<_>>();
-    for chunk in entries.chunks(100) {
+    let ordered = entries.iter().collect::<Vec<_>>();
+    for chunk in ordered.chunks(100) {
         writeln!(out,"{} beginbfchar",chunk.len()).unwrap();
         for (source,dst) in chunk {
             write!(out,"<{source:04X}> <").unwrap();
-            for unit in dst { write!(out,"{unit:04X}").unwrap(); }
+            for unit in dst.iter() { write!(out,"{unit:04X}").unwrap(); }
             out.push_str(">\n");
         }
         out.push_str("endbfchar\n");
     }
     out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
-    Ok(out.into_bytes())
+    Ok((out.into_bytes(), entries))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -226,15 +227,20 @@ pub(crate) fn rewrite(source: &[u8], families: &[String], aliases: &Aliases) -> 
     let mut fonts = BTreeMap::new();
     for face in generated.values() {
         if !maps.contains_key(&face.cmap) {
-            let mapped = remap_cmap(doc.plain_stream(face.cmap)?,aliases)?;
+            let (mapped, entries) = remap_cmap(doc.plain_stream(face.cmap)?,aliases)?;
             doc.replace_stream(face.cmap,mapped.clone())?;
-            maps.insert(face.cmap,mapped);
+            maps.insert(face.cmap,(mapped, entries));
         }
+        // Validate every face, even if more than one CMap refers to the
+        // same embedded font stream.
+        let entries = &maps[&face.cmap].1;
+        let filtered = font::latex_alias_only(doc.plain_stream(face.font)?,aliases,entries)?;
         if !fonts.contains_key(&face.font) {
-            let filtered = font::latex_alias_only(doc.plain_stream(face.font)?,aliases)?;
             doc.replace_stream(face.font,filtered.clone())?;
             doc.objects.get_mut(&face.font).unwrap().value.dict_mut()?.insert(b"Length1".to_vec(),Value::integer(filtered.len()));
             fonts.insert(face.font,filtered);
+        } else if fonts[&face.font] != filtered {
+            return Err(bad("shared embedded font changed during alias validation"));
         }
     }
     strip_document(&mut doc)?;
@@ -243,15 +249,18 @@ pub(crate) fn rewrite(source: &[u8], families: &[String], aliases: &Aliases) -> 
     if faces(&checked,families)? != generated {
         return Err(bad("serialized generated font identity changed"));
     }
-    for (id,expected) in maps {
+    for (&id,(expected, entries)) in &maps {
         let actual = checked.plain_stream(id)?;
-        if actual != expected || remap_cmap(actual,aliases)? != expected {
+        let (remapped, reparsed) = remap_cmap(actual,aliases)?;
+        if actual != expected.as_slice() || &remapped != expected || &reparsed != entries {
             return Err(bad("serialized generated ToUnicode map failed alias validation"));
         }
     }
-    for (id,expected) in fonts {
-        let actual = checked.plain_stream(id)?;
-        if actual != expected || font::latex_alias_only(actual,aliases)? != expected {
+    for face in generated.values() {
+        let actual = checked.plain_stream(face.font)?;
+        let expected = &fonts[&face.font];
+        if actual != expected.as_slice() ||
+            font::latex_alias_only(actual,aliases,&maps[&face.cmap].1)? != *expected {
             return Err(bad("serialized embedded font failed alias validation"));
         }
     }
@@ -273,12 +282,12 @@ mod tests {
     #[test]
     fn remaps_cid_ranges_and_arrays() {
         let original = input("1 beginbfchar\n<0001> <0041>\nendbfchar\n2 beginbfrange\n<0002> <0003> <0042>\n<0004> <0005> [<00410042><0020>]\nendbfrange");
-        let mapped = remap_cmap(&original,&aliases()).unwrap();
+        let (mapped, entries) = remap_cmap(&original,&aliases()).unwrap();
         let s = String::from_utf8(mapped.clone()).unwrap();
         for expected in ["<0001> <E123>","<0002> <E456>","<0003> <E789>","<0004> <E123E456>","<0005> <0020>"] {
             assert!(s.contains(expected),"{s}");
         }
-        assert_eq!(mapped,remap_cmap(&mapped,&aliases()).unwrap());
+        assert_eq!((mapped.clone(), entries),remap_cmap(&mapped,&aliases()).unwrap());
     }
     #[test]
     fn malformed_and_plaintext_mappings_fail() {

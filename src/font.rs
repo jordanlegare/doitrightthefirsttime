@@ -176,6 +176,7 @@ fn latex_names(original: &[u8], family: &str, italic: bool) -> Vec<u8> {
 /// glyph IDs, metrics, outlines and font identity must remain unchanged.
 pub(crate) fn latex_alias_only(
     bytes: &[u8], aliases: &BTreeMap<char, char>,
+    used: &BTreeMap<u16, Vec<u16>>,
 ) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
     let bad = |message: &str| Error::new(ErrorKind::InvalidData, message.to_owned());
@@ -227,7 +228,11 @@ pub(crate) fn latex_alias_only(
             let lo = u32at(sub,p);
             let hi = u32at(sub,p+4);
             let gid = u32at(sub,p+8);
-            if hi < lo || hi > 0x10ffff || gid.checked_add(hi-lo).is_none_or(|g| g >= glyph_count) {
+            // LuaTeX copies the source cmap but may truncate the embedded
+            // glyph array to the highest used GID. Entries for unused glyphs
+            // beyond maxp.numGlyphs are stale, not evidence of a corrupt range.
+            // Validate range structure here; filter missing glyphs below.
+            if hi < lo || hi > 0x10ffff || gid.checked_add(hi-lo).is_none_or(|g| g > u16::MAX as u32) {
                 return Err(bad("Invalid format-12 cmap range"));
             }
             for cp in lo..=hi {
@@ -247,7 +252,22 @@ pub(crate) fn latex_alias_only(
         }
     }
     let allowed: std::collections::BTreeSet<_> = aliases.values().map(|&c| c as u32).collect();
-    let pairs: Vec<_> = original.into_iter().filter(|(cp,_)| *cp == 32 || *cp == 160 || allowed.contains(cp)).collect();
+    // The PDF uses Identity-H with an identity CIDToGIDMap. Every
+    // referenced CID must exist; for single-code-unit destinations its
+    // retained alias must also point to exactly that GID. Never silently
+    // discard a mapping for a referenced glyph.
+    for (&cid, dst) in used {
+        if u32::from(cid) >= glyph_count || cid == 0 {
+            return Err(bad("Generated ToUnicode references a missing embedded glyph"));
+        }
+        if let [unit] = dst.as_slice() {
+            if original.get(&u32::from(*unit)) != Some(&u32::from(cid)) {
+                return Err(bad("Generated ToUnicode and embedded font glyph indices disagree"));
+            }
+        }
+    }
+    let pairs: Vec<_> = original.into_iter().filter(|(cp,gid)|
+        *gid < glyph_count && (*cp == 32 || *cp == 160 || allowed.contains(cp))).collect();
     if !pairs.iter().any(|(cp,_)| allowed.contains(cp)) {
         return Err(bad("Embedded font has no matching PUA glyph mappings"));
     }
@@ -301,7 +321,7 @@ mod latex_tests {
         for style in [Style::Regular, Style::Sans, Style::Italic] {
             let font = CipherFont::from_code("0123-4567-89AB-CDEF-GHJK-MNPQ", style).unwrap();
             let compatible = latex_compatible(&font.ttf, font.aliases(), &font.family, style == Style::Italic);
-            let filtered = latex_alias_only(&compatible, font.aliases()).unwrap();
+            let filtered = latex_alias_only(&compatible, font.aliases(), &BTreeMap::new()).unwrap();
             for (&plain,&alias) in font.aliases() {
                 assert_eq!(glyph(&filtered, alias), glyph(&compatible, alias));
                 assert_eq!(glyph(&filtered, plain), None);
@@ -312,9 +332,56 @@ mod latex_tests {
                 assert_eq!(&compatible[a..a+n], &filtered[b..b+m]);
             }
             assert_eq!(checksum(&filtered),0xB1B0AFBA);
-            assert_eq!(latex_alias_only(&filtered,font.aliases()).unwrap(),filtered);
-            assert!(latex_alias_only(&compatible[..100],font.aliases()).is_err());
+            assert_eq!(latex_alias_only(&filtered,font.aliases(), &BTreeMap::new()).unwrap(),filtered);
+            assert!(latex_alias_only(&compatible[..100],font.aliases(), &BTreeMap::new()).is_err());
         }
+    }
+
+    #[test]
+    fn alias_subset_drops_stale_cmap_gids_but_rejects_referenced_missing_glyphs() {
+        let font = CipherFont::from_code("0123-4567-89AB-CDEF-GHJK-MNPQ", Style::Regular).unwrap();
+        let compatible = latex_compatible(&font.ttf, font.aliases(), &font.family, false);
+        let mut tables = Tables::new();
+        for i in 0..u16at(&compatible, 4) as usize {
+            let p = 12 + 16 * i;
+            let tag: [u8; 4] = compatible[p..p + 4].try_into().unwrap();
+            let (start, len) = directory(&compatible, &tag);
+            tables.insert(tag, compatible[start..start + len].to_vec());
+        }
+        let count = u16at(&tables[b"maxp"], 4);
+        let stale = font.aliases()[&'A'];
+        let live = font.aliases()[&'B'];
+        let live_gid = glyph(&compatible, live).unwrap() as u16;
+        // Reproduce LuaTeX's subset quirk: the source cmap retains entries
+        // for glyphs that are no longer present in the embedded maxp table.
+        let original = &tables[b"cmap"];
+        let p = u32at(original, 16) as usize;
+        let mut pairs = BTreeMap::new();
+        for j in 0..u32at(original, p + 12) as usize {
+            let q = p + 16 + 12 * j;
+            let (lo, hi, gid) = (u32at(original,q), u32at(original,q+4), u32at(original,q+8));
+            for cp in lo..=hi {
+                pairs.insert(cp, if cp == 'A' as u32 || cp == stale as u32 { u32::from(count) } else { gid + cp - lo });
+            }
+        }
+        tables.insert(*b"cmap", cmap(&pairs.into_iter().collect::<Vec<_>>()));
+        w32(tables.get_mut(b"head").unwrap(),8,0);
+        let subset = sfnt(tables);
+        let used = BTreeMap::from([(live_gid, vec![live as u16])]);
+        let filtered = latex_alias_only(&subset, font.aliases(), &used).unwrap();
+        assert_eq!(glyph(&filtered, stale), None);
+        assert_eq!(glyph(&filtered, 'A'), None);
+        assert_eq!(glyph(&filtered, live), Some(u32::from(live_gid)));
+        assert_eq!(latex_alias_only(&filtered, font.aliases(), &used).unwrap(), filtered);
+        for tag in [b"glyf", b"loca", b"hmtx"] {
+            let (a,n) = directory(&subset,tag);
+            let (b,m) = directory(&filtered,tag);
+            assert_eq!(&subset[a..a+n], &filtered[b..b+m]);
+        }
+        let missing = BTreeMap::from([(count, vec![stale as u16])]);
+        assert!(latex_alias_only(&subset, font.aliases(), &missing).is_err());
+        let wrong_alias = BTreeMap::from([(live_gid, vec![stale as u16])]);
+        assert!(latex_alias_only(&subset, font.aliases(), &wrong_alias).is_err());
     }
 
     #[test]
