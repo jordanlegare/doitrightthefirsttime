@@ -1,0 +1,84 @@
+name: Rust and LaTeX regression tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      # This repository uses SHA-256 Git objects. checkout's git init must
+      # use the same format as the remote before attempting a fetch.
+      - name: Select Git object format
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          case "${#EXPECTED_SHA}" in
+            64) echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV" ;;
+            40) echo "GIT_DEFAULT_HASH=sha1" >> "$GITHUB_ENV" ;;
+            *) echo "Unsupported Git object ID length" >&2; exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
+          persist-credentials: false
+      - name: Verify checked-out revision and object format
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git rev-parse --show-object-format
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "Unexpected checkout: $actual (expected $EXPECTED_SHA)" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --all-targets
+  latex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # This repository uses SHA-256 Git objects. checkout's git init must
+      # use the same format as the remote before attempting a fetch.
+      - name: Select Git object format
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          case "${#EXPECTED_SHA}" in
+            64) echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV" ;;
+            40) echo "GIT_DEFAULT_HASH=sha1" >> "$GITHUB_ENV" ;;
+            *) echo "Unsupported Git object ID length" >&2; exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
+          persist-credentials: false
+      - name: Verify checked-out revision and object format
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git rev-parse --show-object-format
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "Unexpected checkout: $actual (expected $EXPECTED_SHA)" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install LaTeX and verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y texlive-luatex texlive-latex-extra texlive-fonts-recommended latexmk biber poppler-utils qpdf
+      - name: Compile structured LaTeX documents with generated fonts
+        run: cargo test --locked --test latex_integration -- --ignored --nocapture

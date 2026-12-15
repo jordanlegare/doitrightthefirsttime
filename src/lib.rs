@@ -1,6 +1,7 @@
 //! Native Sans AI v6 font-cipher port. Obfuscation, not encryption.
 mod font;
 pub mod pdf;
+pub mod latex;
 use std::{collections::{BTreeMap,BTreeSet},sync::OnceLock};
 use regex::Regex;
 use unicode_segmentation::UnicodeSegmentation;

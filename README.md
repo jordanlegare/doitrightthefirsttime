@@ -25,7 +25,7 @@ USAGE:
 
 ARGUMENTS:
     <STYLE>             Font template: regular, sans, or italic (required).
-    <INPUT>             Path to a UTF-8 plain-text file (required).
+    <INPUT>             Path to a UTF-8 plain-text or LaTeX file (required).
     <OUTPUT_DIR>        Directory for the generated files (created if needed).
     [VARIATION_CODE]    Reuse a 24-character base32 code; otherwise generate
                         a random code. Hyphens and spaces are accepted.
@@ -41,6 +41,10 @@ OPTIONS:
     --pdf FILE          Write a self-contained PDF with the cipher TTF embedded.
                         Relative FILE is resolved inside OUTPUT_DIR.
                         PDF mode disables bidi/zero-width perturbation.
+    --latex             Explicit LaTeX mode (automatically selected for .tex).
+    --all-styles        LaTeX: generate all three existing faces (default).
+    --verify            LaTeX: qpdf check and require all fonts embedded.
+    --verbose           LaTeX: print compiler and verification diagnostics.
     --output-text FILE  Also save encoded text to FILE (relative to OUTPUT_DIR).
                         In reuse-only mode defaults to encoded.txt.
     --no-perturb        Disable zero-width and bidirectional perturbation.
@@ -69,7 +73,7 @@ NOTES:
     Font templates are embedded at compile time; no external template files
     are required at runtime. A variation code plus the same style recreates
     the font and aliases, but perturbation is randomized on each encoding.
-    Input is limited to 100,000 UTF-16 code units. Unsupported characters can
+    Plain-text input is limited to 100,000 UTF-16 code units. Unsupported characters can
     remain readable when passed through; keep the original text separately.
     This is text obfuscation, not encryption or guaranteed OCR resistance.
 
@@ -106,6 +110,103 @@ The variation code can be omitted if `variation.txt` is next to the supplied TTF
 PDF mode renders the private-use substitutions directly as positioned glyph IDs, uses a ToUnicode map containing only the encoded PUA aliases (and space), disables bidi/zero-width perturbation, and wraps/paginates text on A4 pages at 12 points with 48-point margins. Tabs become four spaces and nonbreaking spaces become ordinary spaces. Unsupported characters and explicit format controls are rejected instead of producing missing glyphs. No plaintext, variation code, or original text attachment is intentionally stored in the PDF. This is not encryption, and it does not prevent OCR or font-based reverse engineering. PDF input extraction, image handling, glyph-order shuffling and original PDF layout preservation are not implemented by this mode.
 
 Generate a new cipher and PDF without writing a separate TTF with `--pdf new.pdf` and no `--reuse-font`. The generated variation code is printed to stdout; retain it if you need to reproduce the font. Existing normal (non-PDF) mode is unchanged.
+
+
+## Compile a LaTeX project to PDF using freshly generated fonts
+
+This is a second PDF backend; the original plain-text PUA PDF renderer and
+its deterministic variation-code compatibility are unchanged. LaTeX mode
+uses the existing three templates (regular, sans, italic), not additional
+font assets, and requires external LaTeX tools **only when invoked**.
+
+On Debian/Ubuntu:
+
+```sh
+sudo apt install texlive-luatex texlive-latex-extra texlive-fonts-recommended \
+    latexmk biber poppler-utils qpdf
+cargo build --release
+```
+
+On Windows install a current TeX Live or MiKTeX distribution with LuaLaTeX,
+fontspec and latexmk (and Perl if required), Poppler's pdffonts, and qpdf.
+Ensure the executables are available on PATH. The generated TTFs are loaded
+by filename; system font installation is not required.
+
+```sh
+# Auto-detect .tex (case-insensitive), generate new font variation.
+./target/release/sans-ai-rust regular document.tex . --pdf OUTPUT.pdf
+
+# Equivalent explicit mode, with stricter validation.
+./target/release/sans-ai-rust regular document.tex output \
+    --latex --all-styles --verify --verbose --pdf report.pdf
+
+# Select a different default text face, or reproduce a variation.
+./target/release/sans-ai-rust sans document.tex output --pdf sans.pdf
+./target/release/sans-ai-rust italic document.tex output --pdf italic.pdf
+./target/release/sans-ai-rust regular document.tex output \
+    --variation-code 0123-4567-89AB-CDEF-GHJK-MNPQ --pdf repeat.pdf
+```
+
+LaTeX automatically generates all three faces, so --all-styles is optional.
+The positional style selects the default body face. The sans family uses the
+generated sans face; the italic shape uses the generated italic face.
+Bold and bold italic are synthetic (fontspec FakeBold); sans italic uses the
+available italic template. Monospace and mathematical fonts are intentionally
+left to LaTeX, rather than inventing unsupported template styles.
+
+The main input is staged verbatim and compiled with a fontspec hook before
+the document body. There is no regex encoding or rewriting of LaTeX commands.
+Relative inputs, graphics and bibliographies are resolved from the original
+document directory. latexmk handles reruns and available bibliography tools.
+For complex projects, classes that override fonts, special output directories,
+packages requiring shell escape, and nested include paths, compatibility
+must be tested; use ordinary LuaLaTeX-compatible projects.
+
+Each build generates a shared fresh variation code (or uses the explicit
+code), then derives three TTFs with the same randomized glyph outlines,
+glyph indices and metrics as the corresponding cipher fonts. A separate
+LaTeX-compatible cmap adds normal Unicode entries to those same glyphs;
+unique internal and PostScript names distinguish the build. Legacy cipher
+TTFs and their golden vectors are not changed. The compiler may subset the
+generated TTFs, so embedded font streams need not be byte-identical to the
+complete font. Font names are checked using pdffonts before writing the final
+PDF. With --verify, qpdf must also pass its structural check and every listed
+font must be embedded. --verbose prints compiler and verification diagnostics.
+
+**Important distinction:** LaTeX output retains ordinary searchable Unicode
+text, including bookmarks and other metadata. It is a typography-preserving
+mode, not the PUA extraction behavior of the native plain-text PDF renderer.
+The limited glyph repertoire is unchanged; missing characters are errors
+rather than silent missing glyphs. Use an explicit appropriate font for
+unsupported scripts, special symbols or other typography. Additional explicit
+fonts and imported PDFs can also appear in the PDF.
+
+Compilation uses a uniquely named temporary directory under the source
+project directory (which must be writable). Generated fonts, staged source,
+driver and auxiliary files are cleaned on success or failure. Existing output
+files are never intentionally overwritten. The final PDF is only written after
+compilation and font verification succeed. --reuse-font, --output-text and
+--allow-unsupported are rejected in LaTeX mode. The variation and actually
+embedded generated font names are printed on success.
+
+Only compile **trusted** LaTeX documents. Shell escape and latexmk startup
+configuration are disabled, but TeX/LuaTeX and bibliography tools are not a
+security sandbox. They may read files available to the process and trusted
+projects can override settings. For untrusted inputs use an externally
+sandboxed, resource-limited environment.
+
+### Tests
+
+```sh
+cargo test --locked --all-targets
+cargo test --locked --test latex_integration -- --ignored --nocapture
+```
+
+The first command includes cmap equivalence, glyph/metric preservation, font
+checksums, CLI routing and verification parser tests, plus the existing golden
+cipher tests. The second requires all external tools and exercises actual
+LuaLaTeX compilation, included files, equations, tables, cross-references,
+font embedding, fresh variation, output collision protection and failure cleanup.
 
 ## Algorithm
 
