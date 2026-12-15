@@ -4,6 +4,7 @@ Requires pypdf 5.9.x and fontTools 4.x. Never publish the intermediate PDF
 if remapping or font validation fails. Not encryption or OCR protection.
 """
 import io
+import hashlib
 import re
 import sys
 from fontTools.ttLib import TTFont
@@ -141,6 +142,53 @@ def strip_content(stream, pdf):
         stream.set_data(content.get_data())
 
 
+def generated_signature(obj, families):
+    """Fingerprint the exact serialized mapping and embedded font program."""
+    if not isinstance(obj, DictionaryObject) or obj.get('/Type') != '/Font':
+        return None
+    name = str(obj.get('/BaseFont', '')).lstrip('/').split('+')[-1]
+    if name not in families or obj.get('/Subtype') != '/Type0':
+        return None
+    if obj.get('/Encoding') != '/Identity-H':
+        raise ValueError('Unexpected generated font encoding')
+    descendant = obj['/DescendantFonts'][0].get_object()
+    if descendant.get('/CIDToGIDMap', '/Identity') != '/Identity':
+        raise ValueError('Unexpected generated CIDToGIDMap')
+    cmap = obj['/ToUnicode'].get_data()
+    data = descendant['/FontDescriptor']['/FontFile2'].get_data()
+    return name, cmap, hashlib.sha256(data).digest()
+
+
+def validate_serialized(target, families, aliases, expected):
+    """Reopen the PDF on disk; reject a lost or restored plaintext mapping."""
+    with open(target, 'rb') as f:
+        reader = PdfReader(f, strict=True)
+        # Clone the reachable document graph rather than auditing stale objects.
+        reopened = PdfWriter(clone_from=reader)
+        found = set()
+        allowed = {ord(c) for c in aliases.values()} | {32, 160}
+        for obj in reopened._objects:
+            signature = generated_signature(obj, families)
+            if signature is None:
+                continue
+            name, cmap, _ = signature
+            if signature not in expected or remap_cmap(cmap, aliases) != cmap:
+                raise ValueError(f'Serialized generated font mapping changed: {name}')
+            descendant = obj['/DescendantFonts'][0].get_object()
+            data = descendant['/FontDescriptor']['/FontFile2'].get_data()
+            with TTFont(io.BytesIO(data)) as ttf:
+                if not ttf['cmap'].tables or any(
+                    not table.isUnicode() or any(cp not in allowed for cp in table.cmap)
+                    for table in ttf['cmap'].tables
+                ):
+                    raise ValueError(f'Plaintext font cmap survived serialization: {name}')
+            found.add(name)
+        if found != set(families):
+            raise ValueError(f'Serialized generated font set mismatch: {found}')
+        if reader.trailer['/Root'].get('/Metadata') or reader.trailer['/Root'].get('/StructTreeRoot'):
+            raise ValueError('Unexpected metadata or structure tree survived alias processing')
+
+
 def rewrite(source, target, families, aliases):
     writer = PdfWriter(clone_from=PdfReader(source, strict=True))
     found, maps, files = set(), set(), set()
@@ -197,8 +245,14 @@ def rewrite(source, target, families, aliases):
             for ref in refs if isinstance(refs, ArrayObject) else [refs]:
                 strip_content(ref.get_object(), writer)
     writer.compress_identical_objects(remove_identicals=False, remove_orphans=True)
+    expected = set()
+    for obj in writer._objects:
+        signature = generated_signature(obj, families)
+        if signature is not None:
+            expected.add(signature)
     with open(target, 'wb') as out:
         writer.write(out)
+    validate_serialized(target, families, aliases, expected)
 
 
 if __name__ == '__main__':
