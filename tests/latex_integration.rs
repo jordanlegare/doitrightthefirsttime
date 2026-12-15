@@ -106,13 +106,14 @@ See section \ref{sec:test}.
         .output().unwrap();
     assert!(!failed.status.success());
     assert!(!p.0.join("fail-closed.pdf").exists());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Python alias dependency preflight"));
     // A helper that exits successfully but copies the original searchable
     // PDF must also fail closed, not merely pass the font embedding check.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let fake = p.0.join("fake-python");
-        fs::write(&fake, "#!/bin/sh\ncp \"$2\" \"$3\"\n").unwrap();
+        fs::write(&fake, "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\ncp \"$2\" \"$3\"\n").unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
         let bypass = Command::new(env!("CARGO_BIN_EXE_sans-ai-rust"))
             .current_dir(&p.0)
