@@ -13,6 +13,34 @@ pub struct LatexOutput {
     pub variation: String,
     /// PostScript names of the generated faces actually used in the PDF.
     pub embedded_fonts: Vec<String>,
+    /// Independent Poppler extraction check for default alias output.
+    pub extraction_audit: Option<ExtractionAudit>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExtractionAudit {
+    pub private_use_characters: usize,
+    pub other_non_whitespace_characters: usize,
+}
+
+fn audit_extracted_text(text: &str, aliases: &std::collections::BTreeMap<char, char>) -> Result<ExtractionAudit, Box<dyn Error>> {
+    let allowed: std::collections::BTreeSet<_> = aliases.values().copied().collect();
+    let mut audit = ExtractionAudit { private_use_characters: 0, other_non_whitespace_characters: 0 };
+    for ch in text.chars() {
+        if ch.is_whitespace() { continue; }
+        if allowed.contains(&ch) {
+            audit.private_use_characters += 1;
+        } else {
+            if ('\u{e000}'..='\u{f8ff}').contains(&ch) {
+                return Err("Extracted private-use character does not belong to this build's variation".into());
+            }
+            audit.other_non_whitespace_characters += 1;
+        }
+    }
+    if audit.private_use_characters == 0 {
+        return Err("Default LaTeX PDF rejected: pdftotext extracted no aliases for this build. The alias pass did not produce verifiable output; no PDF was published.".into());
+    }
+    Ok(audit)
 }
 
 struct Workspace(PathBuf);
@@ -177,6 +205,7 @@ pub fn render_with_mode(
     let report = run(Command::new("pdffonts").arg(&original), "pdffonts", verbose)?;
     let report = String::from_utf8_lossy(&report.stdout);
     let embedded_fonts = embedded_generated(&report, &families, verify)?;
+    let mut extraction_audit = None;
     let output = if searchable {
         original
     } else {
@@ -197,6 +226,13 @@ pub fn render_with_mode(
             !embedded_fonts.iter().all(|face| final_fonts.contains(face)) {
             return Err("Embedded generated font set changed during alias postprocessing".into());
         }
+        // Validate the exact serialized bytes independently of the helper.
+        // This check is mandatory, even when --verify was not requested.
+        let extracted = run(Command::new("pdftotext").arg("-enc").arg("UTF-8").arg(&target).arg("-"),
+            "pdftotext alias audit", false)?;
+        let extracted = std::str::from_utf8(&extracted.stdout)?;
+        let cipher = CipherFont::from_code(&code, style)?;
+        extraction_audit = Some(audit_extracted_text(extracted, cipher.aliases())?);
         target
     };
     let pdf = fs::read(&output)?;
@@ -206,7 +242,7 @@ pub fn render_with_mode(
     if verify {
         run(Command::new("qpdf").arg("--check").arg(&output), "qpdf", verbose)?;
     }
-    Ok(LatexOutput { pdf, variation: code, embedded_fonts })
+    Ok(LatexOutput { pdf, variation: code, embedded_fonts, extraction_audit })
 }
 
 #[cfg(test)]
@@ -219,6 +255,16 @@ mod tests {
         assert!(s.contains(r"\setsansfont{sans.ttf}"));
         assert!(s.contains(r"\input{.sansai-build-test/source.tex}"));
         assert!(s.contains("ItalicFont=italic.ttf"));
+    }
+
+    #[test]
+    fn extraction_audit_rejects_plaintext_and_foreign_variation() {
+        let aliases = [('A', '\u{e123}'), ('B', '\u{e456}')].into_iter().collect();
+        assert!(audit_extracted_text("AB plaintext", &aliases).is_err());
+        assert!(audit_extracted_text("\n \t", &aliases).is_err());
+        assert!(audit_extracted_text("\u{e123}\u{e999}", &aliases).is_err());
+        assert_eq!(audit_extracted_text("\u{e123} \u{e456}\n42", &aliases).unwrap(),
+            ExtractionAudit { private_use_characters: 2, other_non_whitespace_characters: 2 });
     }
 
     #[test]
