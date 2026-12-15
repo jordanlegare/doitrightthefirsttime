@@ -1,0 +1,197 @@
+//! LuaLaTeX backend for trusted LaTeX projects.
+//! This is a typesetting mode: normal Unicode remains readable/extractable.
+use crate::{font, new_variation_code, normalize_code, CipherFont, Style};
+use std::{
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+pub struct LatexOutput {
+    pub pdf: Vec<u8>,
+    pub variation: String,
+    /// PostScript names of the generated faces actually used in the PDF.
+    pub embedded_fonts: Vec<String>,
+}
+
+struct Workspace(PathBuf);
+impl Workspace {
+    fn create(parent: &Path) -> Result<Self, Box<dyn Error>> {
+        for _ in 0..8 {
+            let name = format!(".sansai-build-{}", new_variation_code()?);
+            let path = parent.join(name);
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Cannot create LaTeX workspace in {}: {e}", parent.display()).into()),
+            }
+        }
+        Err("Could not allocate a unique LaTeX workspace".into())
+    }
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("Warning: could not remove LaTeX workspace {}: {e}", self.0.display());
+        }
+    }
+}
+
+fn run(command: &mut Command, tool: &str, verbose: bool) -> Result<Output, Box<dyn Error>> {
+    let result = command.output().map_err(|e| format!("Could not execute {tool}: {e}. Install the LaTeX/PDF dependencies listed in README.md."))?;
+    if verbose {
+        eprintln!("{}", String::from_utf8_lossy(&result.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+    }
+    if !result.status.success() {
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let tail = |s: &str| {
+            let lines: Vec<_> = s.lines().collect();
+            lines[lines.len().saturating_sub(45)..].join("\n")
+        };
+        return Err(format!("{tool} failed ({}):\n{}\n{}", result.status, tail(&stdout), tail(&stderr)).into());
+    }
+    Ok(result)
+}
+
+fn driver(dir: &str, main: &str) -> String {
+    // dir and main are generated ASCII names, never untrusted TeX input.
+    // The source itself is copied unchanged. Run the engine from the source
+    // project root so relative includes, images and bibliographies resolve.
+    format!(r#"\AddToHook{{begindocument/before}}{{%
+\RequirePackage{{fontspec}}%
+\setmainfont{{{main}.ttf}}[Path=./{dir}/,BoldFont={main}.ttf,BoldFeatures={{FakeBold=2}},ItalicFont=italic.ttf,BoldItalicFont=italic.ttf,BoldItalicFeatures={{FakeBold=2}}]%
+\setsansfont{{sans.ttf}}[Path=./{dir}/,BoldFont=sans.ttf,BoldFeatures={{FakeBold=2}},ItalicFont=italic.ttf,BoldItalicFont=italic.ttf,BoldItalicFeatures={{FakeBold=2}}]%
+\tracinglostchars=3\relax
+}}
+\input{{{dir}/source.tex}}
+"#)
+}
+
+// Poppler prints five fixed trailing fields: emb, sub, uni, object, generation.
+// The type column may contain whitespace (e.g. "CID TrueType").
+fn embedded_generated(
+    report: &str, families: &[String], strict: bool,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut found = Vec::new();
+    for line in report.lines().skip(2).filter(|l| !l.trim().is_empty()) {
+        let cols: Vec<_> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            return Err("Could not parse pdffonts output".into());
+        }
+        let embedded = cols[cols.len() - 5] == "yes";
+        let name = cols[0].split_once('+').map_or(cols[0], |(_, suffix)| suffix);
+        if let Some(family) = families.iter().find(|f| f.as_str() == name) {
+            if !embedded {
+                return Err(format!("Generated font {name} was not embedded").into());
+            }
+            if !found.contains(family) {
+                found.push(family.clone());
+            }
+        } else if strict && !embedded {
+            return Err(format!("PDF includes unembedded font {name}").into());
+        }
+    }
+    if found.is_empty() {
+        return Err("PDF contains none of this build's generated Sans AI fonts; the document may override its font families or contain no text".into());
+    }
+    Ok(found)
+}
+
+/// Compile a trusted UTF-8 LaTeX project with the three existing font templates.
+///
+/// Fresh variation code by default. The generated TTFs keep their original
+/// randomized outlines, but add ordinary Unicode cmap entries for LaTeX.
+/// Text remains searchable; this is NOT the plain-text PUA PDF mode.
+/// Requires latexmk, lualatex (TeX Live 2021+), fontspec, and pdffonts.
+/// Strict verification additionally requires qpdf.
+/// Shell escape and latexmk startup files are disabled, not a security sandbox.
+pub fn render(
+    input: &Path, style: Style, variation: Option<&str>, verify: bool, verbose: bool,
+) -> Result<LatexOutput, Box<dyn Error>> {
+    let input = input.canonicalize()?;
+    if !input.is_file() {
+        return Err("LaTeX input must be a regular file".into());
+    }
+    let parent = input.parent().ok_or("LaTeX input has no parent directory")?;
+    let code = match variation {
+        Some(code) => normalize_code(code)?,
+        None => new_variation_code()?,
+    };
+    let work = Workspace::create(parent)?;
+    let dir = work.0.file_name().and_then(|s| s.to_str()).ok_or("Invalid workspace name")?;
+    let mut families = Vec::new();
+    for (face, filename) in [(Style::Regular, "regular.ttf"), (Style::Sans, "sans.ttf"), (Style::Italic, "italic.ttf")] {
+        let generated = CipherFont::from_code(&code, face)?;
+        let family = format!("{}TeX", generated.family);
+        let ttf = font::latex_compatible(&generated.ttf, generated.aliases(), &family, face == Style::Italic);
+        fs::write(work.0.join(filename), &ttf)?;
+        families.push(family);
+    }
+    let main = match style {
+        Style::Regular => "regular",
+        Style::Sans => "sans",
+        Style::Italic => "italic",
+    };
+    // Validate UTF-8 and stage the original verbatim; no token substitution.
+    let source = fs::read_to_string(&input)?;
+    fs::write(work.0.join("source.tex"), source)?;
+    fs::write(work.0.join("driver.tex"), driver(dir, main))?;
+    let mut latex = Command::new("latexmk");
+    latex.current_dir(parent)
+        .arg("-norc")
+        .arg("-lualatex")
+        .arg("-lualatex=lualatex -no-shell-escape %O %S")
+        .arg("-interaction=nonstopmode")
+        .arg("-halt-on-error")
+        .arg("-file-line-error")
+        .arg("-e").arg("$max_repeat = 5;")
+        .arg(format!("-outdir={dir}"))
+        .arg(format!("{dir}/driver.tex"));
+    run(&mut latex, "latexmk/LuaLaTeX", verbose)?;
+    let log = fs::read_to_string(work.0.join("driver.log"))?;
+    if log.contains("Missing character:") {
+        return Err("LaTeX reported missing glyphs. The existing Sans AI fonts cover a limited Latin repertoire; use another explicit font for unsupported symbols.".into());
+    }
+    let output = work.0.join("driver.pdf");
+    let pdf = fs::read(&output)?;
+    if !pdf.starts_with(b"%PDF-") {
+        return Err("LuaLaTeX did not produce a valid PDF header".into());
+    }
+    let report = run(Command::new("pdffonts").arg(&output), "pdffonts", verbose)?;
+    let report = String::from_utf8_lossy(&report.stdout);
+    let embedded_fonts = embedded_generated(&report, &families, verify)?;
+    if verify {
+        run(Command::new("qpdf").arg("--check").arg(&output), "qpdf", verbose)?;
+    }
+    Ok(LatexOutput { pdf, variation: code, embedded_fonts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn driver_preserves_source_and_selects_fonts() {
+        let s = driver(".sansai-build-test", "sans");
+        assert!(s.contains(r"\setmainfont{sans.ttf}"));
+        assert!(s.contains(r"\setsansfont{sans.ttf}"));
+        assert!(s.contains(r"\input{.sansai-build-test/source.tex}"));
+        assert!(s.contains("ItalicFont=italic.ttf"));
+    }
+
+    #[test]
+    fn verifies_generated_font_embedding() {
+        let family = vec!["SansAITestTeX".to_owned()];
+        let header = "name type encoding emb sub uni object ID\n------------------\n";
+        let ok = format!("{header}ABCDEF+SansAITestTeX CID TrueType Identity-H yes yes yes 12 0\n");
+        assert_eq!(embedded_generated(&ok, &family, true).unwrap(), family);
+        let bad = ok.replace("yes yes yes", "no yes yes");
+        assert!(embedded_generated(&bad, &family, false).is_err());
+        assert!(embedded_generated(header, &family, false).is_err());
+        let fallback = format!("{ok}Other Type 1 Builtin no no no 14 0\n");
+        assert!(embedded_generated(&fallback, &family, false).is_ok());
+        assert!(embedded_generated(&fallback, &family, true).is_err());
+    }
+}
