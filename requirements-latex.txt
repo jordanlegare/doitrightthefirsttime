@@ -1,0 +1,3 @@
+# Required only for the default LaTeX PDF alias postprocessor.
+pypdf>=5.9,<6
+fonttools>=4.55,<5
