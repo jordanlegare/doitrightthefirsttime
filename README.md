@@ -2,48 +2,6 @@
 
 A standalone Rust library and CLI based on the font-cipher and combined conversion routines in the supplied Sans AI Chrome extension `background.js`. It does not require JavaScript, Chrome, or external font files at runtime. This is text obfuscation, not encryption, access control, or protection against OCR.
 
-## Build with statically embedded font templates
-
-From the root of this crate, extract the three original templates from your own `sans_ai.tar.gz`:
-
-```sh
-mkdir -p fonts
-tar -xzf /path/to/sans_ai.tar.gz -C . \
-    fonts/cipher-template.ttf \
-    fonts/cipher-template-sans.ttf \
-    fonts/cipher-template-italic.ttf
-cargo build --release
-cargo test --release
-```
-
-Alternatively, point to an existing extension directory's `fonts` subdirectory:
-
-```sh
-SANS_AI_FONT_DIR=/absolute/path/to/fonts cargo build --release
-SANS_AI_FONT_DIR=/absolute/path/to/fonts cargo test --release
-```
-
-`build.rs` copies the templates into Cargo's build output; `include_bytes!` embeds each into the binary/library at compile time. The font templates are not redistributed in this source package. The resulting binary still uses the platform's normal Rust linking defaults; static embedding of the fonts does not imply a fully statically linked executable.
-
-## Library
-
-```rust
-use sans_ai_rust::{CipherFont, Style};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let font = CipherFont::generate(Style::Sans)?;
-    let encoded = font.encode("Bonjour Québec!", false, true)?;
-    // Register font.ttf in the renderer using its in-memory font loading API.
-    println!("{} {}", font.family, encoded.text);
-    // Save the variation code and style to recreate the same font.
-    let restored = CipherFont::from_code(&font.variation, font.style)?;
-    assert_eq!(font.ttf, restored.ttf);
-    Ok(())
-}
-```
-
-The `encode` arguments are text, allow unsupported graphemes, and enable Unicode perturbation. `false` for unsupported characters is strict. `false` for perturbation still applies the private-use substitutions, but omits invisible separators and bidi overrides, and permits direct reversal with `decode_aliases`. With perturbation on, `decode_aliases` does not reconstruct the original logical string. Store the original separately if you need editable text, search or accessibility.
-
 ## CLI
 
 After compiling, the executable is `target/release/sans-ai-rust` (on Windows, `target\release\sans-ai-rust.exe`). Run the built-in help without any input file:
