@@ -84,48 +84,16 @@ fn run(command: &mut Command, tool: &str, verbose: bool) -> Result<Output, Box<d
     Ok(result)
 }
 
-// Honour an explicit interpreter first, then an activated virtual environment
-// or the documented project-local virtual environment. Never install packages
-// implicitly or select an interpreter from the input document's directory.
-fn python_interpreter() -> Result<std::ffi::OsString, Box<dyn Error>> {
-    if let Some(explicit) = std::env::var_os("SANS_AI_PYTHON") {
-        if explicit.is_empty() {
-            return Err("SANS_AI_PYTHON must name a Python executable".into());
-        }
-        return Ok(explicit);
-    }
-    let executable = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
-    if let Some(active) = std::env::var_os("VIRTUAL_ENV") {
-        return Ok(PathBuf::from(active).join(executable).into_os_string());
-    }
-    let local = std::env::current_dir()?.join(".venv-latex").join(executable);
-    if local.is_file() {
-        return Ok(local.into_os_string());
-    }
-    Ok(if cfg!(windows) { "python".into() } else { "python3".into() })
-}
-
-fn preflight_python(verbose: bool) -> Result<std::ffi::OsString, Box<dyn Error>> {
-    let python = python_interpreter()?;
-    let result = run(Command::new(&python).args(["-c",
-        "from fontTools.ttLib import TTFont; from pypdf import PdfReader, PdfWriter"]),
-        "Python alias dependency preflight", verbose);
-    if let Err(e) = result {
-        return Err(format!(
-            "Default LaTeX alias mode requires fontTools and pypdf in the selected Python interpreter {:?}.\n\
-             Install them in a virtual environment: python -m pip install -r requirements-latex.txt\n\
-             Activate .venv-latex or set SANS_AI_PYTHON to that environment's Python executable.\n\
-             No PDF was published.\n{e}", python
-        ).into());
-    }
-    Ok(python)
-}
-
-fn driver(dir: &str, main: &str) -> String {
+fn driver(dir: &str, main: &str, searchable: bool) -> String {
     // dir and main are generated ASCII names, never untrusted TeX input.
     // The source itself is copied unchanged. Run the engine from the source
     // project root so relative includes, images and bibliographies resolve.
-    format!(r#"\AddToHook{{begindocument/before}}{{%
+    // The native parser consumes a controlled classic-xref intermediate.
+    // Keep searchable mode's normal compression settings.
+    let compression = if searchable { "" } else {
+        "\\pdfvariable compresslevel=0\\relax\n\\pdfvariable objcompresslevel=0\\relax\n"
+    };
+    format!(r#"{compression}\AddToHook{{begindocument/before}}{{%
 \RequirePackage{{fontspec}}%
 \setmainfont{{{main}.ttf}}[Path=./{dir}/,BoldFont={main}.ttf,BoldFeatures={{FakeBold=2}},ItalicFont=italic.ttf,BoldItalicFont=italic.ttf,BoldItalicFeatures={{FakeBold=2}}]%
 \setsansfont{{sans.ttf}}[Path=./{dir}/,BoldFont=sans.ttf,BoldFeatures={{FakeBold=2}},ItalicFont=italic.ttf,BoldItalicFont=italic.ttf,BoldItalicFeatures={{FakeBold=2}}]%
@@ -173,8 +141,8 @@ fn embedded_generated(
 /// its ordinary Unicode cmap entries after typesetting. This does not prevent
 /// OCR, glyph analysis, or reading text from other fonts and imported content.
 /// Requires latexmk, lualatex (TeX Live 2021+), fontspec, and pdffonts.
-/// Default alias mode additionally requires Python with pypdf 5.9.x and
-/// fontTools 4.x. Strict verification additionally requires qpdf.
+/// Default alias mode additionally requires pdftotext for independent extraction.
+/// PDF postprocessing is native Rust. Strict verification additionally requires qpdf.
 /// Shell escape and latexmk startup files are disabled, not a security sandbox.
 pub fn render(
     input: &Path, style: Style, variation: Option<&str>, verify: bool, verbose: bool,
@@ -196,20 +164,16 @@ pub fn render_with_mode(
         Some(code) => normalize_code(code)?,
         None => new_variation_code()?,
     };
-    // Detect a missing interpreter or module before generating fonts or
-    // invoking LuaLaTeX, so failed setup never leaves an intermediate PDF.
-    let python = if searchable { None } else { Some(preflight_python(verbose)?) };
     let work = Workspace::create(parent)?;
     let dir = work.0.file_name().and_then(|s| s.to_str()).ok_or("Invalid workspace name")?;
     let mut families = Vec::new();
-    let mut mapping = String::new();
+    let mut aliases = std::collections::BTreeMap::new();
     for (face, filename) in [(Style::Regular, "regular.ttf"), (Style::Sans, "sans.ttf"), (Style::Italic, "italic.ttf")] {
         let generated = CipherFont::from_code(&code, face)?;
-        if mapping.is_empty() {
-            for (&plain, &alias) in generated.aliases() {
-                use std::fmt::Write as _;
-                writeln!(&mut mapping, "{:X} {:X}", plain as u32, alias as u32)?;
-            }
+        if aliases.is_empty() {
+            aliases = generated.aliases().clone();
+        } else if &aliases != generated.aliases() {
+            return Err("Generated font styles disagree on variation aliases".into());
         }
         let family = format!("{}TeX", generated.family);
         let ttf = font::latex_compatible(&generated.ttf, generated.aliases(), &family, face == Style::Italic);
@@ -224,7 +188,7 @@ pub fn render_with_mode(
     // Validate UTF-8 and stage the original verbatim; no token substitution.
     let source = fs::read_to_string(&input)?;
     fs::write(work.0.join("source.tex"), source)?;
-    fs::write(work.0.join("driver.tex"), driver(dir, main))?;
+    fs::write(work.0.join("driver.tex"), driver(dir, main, searchable))?;
     let mut latex = Command::new("latexmk");
     latex.current_dir(parent)
         .arg("-norc")
@@ -251,14 +215,10 @@ pub fn render_with_mode(
     } else {
         // Keep the normal Unicode document strictly inside the temporary workspace.
         // Never fall back to publishing it if the alias pass fails.
-        let helper = work.0.join("latex_alias.py");
-        let map = work.0.join("aliases.txt");
         let target = work.0.join("aliased.pdf");
-        fs::write(&helper, include_str!("latex_alias.py"))?;
-        fs::write(&map, mapping)?;
-        let python = python.as_ref().ok_or("Missing preflighted Python interpreter")?;
-        run(Command::new(python).arg(&helper).arg(&original).arg(&target)
-            .arg(&map).args(&embedded_fonts), "PDF alias postprocessor (Python)", verbose)?;
+        let rewritten = crate::latex_alias::rewrite(&fs::read(&original)?, &embedded_fonts, &aliases)
+            .map_err(|e| format!("Native PDF alias postprocessor failed: {e}. No PDF was published."))?;
+        fs::write(&target, rewritten)?;
         let final_report = run(Command::new("pdffonts").arg(&target), "pdffonts", verbose)?;
         let final_fonts = embedded_generated(&String::from_utf8_lossy(&final_report.stdout), &families, verify)?;
         if final_fonts.len() != embedded_fonts.len() ||
@@ -270,8 +230,7 @@ pub fn render_with_mode(
         let extracted = run(Command::new("pdftotext").arg("-enc").arg("UTF-8").arg(&target).arg("-"),
             "pdftotext alias audit", false)?;
         let extracted = std::str::from_utf8(&extracted.stdout)?;
-        let cipher = CipherFont::from_code(&code, style)?;
-        extraction_audit = Some(audit_extracted_text(extracted, cipher.aliases())?);
+        extraction_audit = Some(audit_extracted_text(extracted, &aliases)?);
         target
     };
     let pdf = fs::read(&output)?;
@@ -289,7 +248,10 @@ mod tests {
     use super::*;
     #[test]
     fn driver_preserves_source_and_selects_fonts() {
-        let s = driver(".sansai-build-test", "sans");
+        let s = driver(".sansai-build-test", "sans", false);
+        assert!(s.contains(r"\pdfvariable compresslevel=0"));
+        assert!(s.contains(r"\pdfvariable objcompresslevel=0"));
+        assert!(!driver(".sansai-build-test", "sans", true).contains(r"\pdfvariable compresslevel=0"));
         assert!(s.contains(r"\setmainfont{sans.ttf}"));
         assert!(s.contains(r"\setsansfont{sans.ttf}"));
         assert!(s.contains(r"\input{.sansai-build-test/source.tex}"));

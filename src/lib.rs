@@ -1,5 +1,7 @@
 //! Native Sans AI v6 font-cipher port. Obfuscation, not encryption.
 mod font;
+mod latex_pdf;
+mod latex_alias;
 pub mod pdf;
 pub mod latex;
 use std::{collections::{BTreeMap,BTreeSet},sync::OnceLock};
