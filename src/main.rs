@@ -10,7 +10,7 @@ USAGE:
 
 ARGUMENTS:
     <STYLE>             Font template: regular, sans, or italic (required).
-    <INPUT>             Path to a UTF-8 plain-text file (required).
+    <INPUT>             Path to a UTF-8 plain-text or LaTeX file (required).
     <OUTPUT_DIR>        Directory for the generated files (created if needed).
     [VARIATION_CODE]    Reuse a 24-character base32 code; otherwise generate
                         a random code. Hyphens and spaces are accepted.
@@ -26,6 +26,11 @@ OPTIONS:
     --pdf FILE          Write a self-contained PDF with the cipher TTF embedded.
                         Relative FILE is resolved inside OUTPUT_DIR.
                         PDF mode disables bidi/zero-width perturbation.
+    --latex             Compile a LaTeX document using fresh generated TTFs.
+                        Automatically selected for .tex inputs; requires --pdf.
+    --all-styles        Accepted in LaTeX mode; all three faces are always generated.
+    --verify            LaTeX: require qpdf structural check and all fonts embedded.
+    --verbose           LaTeX: print compiler and verification diagnostics.
     --output-text FILE  Also save encoded text to FILE (relative to OUTPUT_DIR).
                         In reuse-only mode defaults to encoded.txt.
     --no-perturb        Disable zero-width and bidirectional perturbation.
@@ -45,6 +50,7 @@ OUTPUT FILES (legacy mode; existing files are overwritten):
 
 EXAMPLES:
     sans-ai-rust sans input.txt output
+    sans-ai-rust regular document.tex output --pdf document.pdf --verify
     sans-ai-rust regular input.txt output --reuse-font existing.ttf --pdf document.pdf
     sans-ai-rust italic input.txt output --no-perturb
     sans-ai-rust sans input.txt output --variation-code 0123-4567-89AB-CDEF-GHJK-MNPQ
@@ -54,7 +60,8 @@ NOTES:
     Font templates are embedded at compile time; no external template files
     are required at runtime. A variation code plus the same style recreates
     the font and aliases, but perturbation is randomized on each encoding.
-    Input is limited to 100,000 UTF-16 code units. Unsupported characters can
+    Plain-text input is limited to 100,000 UTF-16 code units.
+    LaTeX mode preserves normal Unicode and does not obfuscate extracted text. Unsupported characters can
     remain readable when passed through; keep the original text separately.
     This is text obfuscation, not encryption or guaranteed OCR resistance.
 
@@ -75,6 +82,9 @@ struct Config {
     reuse_font: Option<PathBuf>,
     pdf: Option<PathBuf>,
     output_text: Option<PathBuf>,
+    latex: bool,
+    verify: bool,
+    verbose: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,12 +104,20 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     let mut reuse_font = None;
     let mut pdf = None;
     let mut output_text = None;
+    let mut latex = false;
+    let mut verify = false;
+    let mut verbose = false;
+    let mut all_styles = false;
     while let Some(arg) = args.next() {
         if options {
             match arg.to_str() {
                 Some("-h" | "--help") => return Ok(Command::Help),
                 Some("-V" | "--version") => return Ok(Command::Version),
                 Some("--") => { options = false; continue; }
+                Some("--latex") => { latex = true; continue; }
+                Some("--verify") => { verify = true; continue; }
+                Some("--verbose") => { verbose = true; continue; }
+                Some("--all-styles") => { all_styles = true; continue; }
                 Some("--no-perturb") => { perturb = false; continue; }
                 Some("--allow-unsupported") => { allow_unsupported = true; continue; }
                 Some("--reuse-font" | "--pdf" | "--output-text") => {
@@ -141,6 +159,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     };
     let input = PathBuf::from(positional.next().unwrap());
     let output = PathBuf::from(positional.next().unwrap());
+    latex |= input.extension().and_then(|e| e.to_str()).map_or(false, |e| e.eq_ignore_ascii_case("tex"));
     if let Some(code) = positional.next() {
         if variation.is_some() {
             return Err("Supply the variation code either positionally or with --variation-code, not both".into());
@@ -150,13 +169,41 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     if let Some(code) = variation.as_mut() {
         *code = sans_ai_rust::normalize_code(code).map_err(|e| e.to_string())?;
     }
+    if latex {
+        if pdf.is_none() { return Err("LaTeX input requires --pdf FILE".into()); }
+        if reuse_font.is_some() || output_text.is_some() || allow_unsupported {
+            return Err("LaTeX mode does not support --reuse-font, --output-text or --allow-unsupported".into());
+        }
+    } else if verify || verbose || all_styles {
+        return Err("--verify, --verbose and --all-styles require LaTeX input".into());
+    }
     if pdf.is_some() && allow_unsupported { return Err("PDF mode cannot render unsupported characters; remove --allow-unsupported".into()); }
     if output_text.is_some() && pdf.is_none() && reuse_font.is_none() { return Err("--output-text requires --pdf or --reuse-font".into()); }
     if pdf.is_some() { perturb = false; }
-    Ok(Command::Encode(Config { style, input, output, variation, perturb, allow_unsupported, reuse_font, pdf, output_text }))
+    Ok(Command::Encode(Config { style, input, output, variation, perturb, allow_unsupported, reuse_font, pdf, output_text, latex, verify, verbose }))
 }
 
 fn encode(config: Config) -> Result<(), Box<dyn Error>> {
+    if config.latex {
+        let pdf_path = config.output.join(config.pdf.as_ref().ok_or("Missing PDF output")?);
+        if fs::symlink_metadata(&pdf_path).is_ok() {
+            return Err(format!("Output already exists: {}", pdf_path.display()).into());
+        }
+        fs::create_dir_all(&config.output)?;
+        let result = sans_ai_rust::latex::render(
+            &config.input, config.style, config.variation.as_deref(), config.verify, config.verbose,
+        )?;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&pdf_path)?;
+        if let Err(e) = file.write_all(&result.pdf).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&pdf_path);
+            return Err(e.into());
+        }
+        println!("PDF: {}", pdf_path.display());
+        println!("Variation: {}", result.variation);
+        println!("Embedded generated fonts: {}", result.embedded_fonts.join(", "));
+        return Ok(());
+    }
     let text = fs::read_to_string(&config.input)?;
     let font = if let Some(path) = &config.reuse_font {
         let code = match &config.variation {
@@ -242,16 +289,16 @@ mod tests {
     #[test]
     fn defaults_and_legacy_syntax() {
         assert_eq!(parse(&["sans", "in.txt", "out"]), Ok(Command::Encode(Config {
-            style: Style::Sans, input: "in.txt".into(), output: "out".into(), variation: None, perturb: true, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None,
+            style: Style::Sans, input: "in.txt".into(), output: "out".into(), variation: None, perturb: true, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None, latex: false, verify: false, verbose: false,
         })));
         assert_eq!(parse(&["regular", "in.txt", "out", CODE, "--no-perturb"]), Ok(Command::Encode(Config {
-            style: Style::Regular, input: "in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None,
+            style: Style::Regular, input: "in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None, latex: false, verify: false, verbose: false,
         })));
     }
     #[test]
     fn named_options_and_end_marker() {
         assert_eq!(parse(&["--allow-unsupported", "--variation-code", CODE, "italic", "--no-perturb", "--", "-in.txt", "out"]), Ok(Command::Encode(Config {
-            style: Style::Italic, input: "-in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: true, reuse_font: None, pdf: None, output_text: None,
+            style: Style::Italic, input: "-in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: true, reuse_font: None, pdf: None, output_text: None, latex: false, verify: false, verbose: false,
         })));
     }
     #[test]
@@ -264,6 +311,18 @@ mod tests {
         assert!(parse(&["sans", "in", "out", "--pdf"]).is_err());
         assert!(parse(&["sans", "in", "out", "--pdf", "a.pdf", "--allow-unsupported"]).is_err());
     }
+    #[test]
+    fn latex_routing_and_options() {
+        let Command::Encode(config) = parse(&["regular", "doc.TEX", "out", "--pdf", "doc.pdf", "--verify", "--verbose", "--all-styles"]).unwrap() else { panic!("expected encode") };
+        assert!(config.latex && config.verify && config.verbose && !config.perturb);
+        let Command::Encode(explicit) = parse(&["sans", "source", "out", "--latex", "--pdf", "doc.pdf"]).unwrap() else { panic!("expected encode") };
+        assert!(explicit.latex);
+        assert!(parse(&["regular", "doc.tex", "out"]).is_err());
+        assert!(parse(&["regular", "doc.tex", "out", "--pdf", "a.pdf", "--reuse-font", "a.ttf"]).is_err());
+        assert!(parse(&["regular", "doc.tex", "out", "--pdf", "a.pdf", "--output-text", "a.txt"]).is_err());
+        assert!(parse(&["regular", "doc.txt", "out", "--verify"]).is_err());
+    }
+
     #[test]
     fn rejects_invalid_arguments() {
         assert!(parse(&[]).is_err());
