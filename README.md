@@ -253,3 +253,17 @@ output collision protection and failure cleanup.
 The original JavaScript was executed under Node.js against all three supplied templates to generate fixed reference vectors. `cargo test` includes expected byte lengths, FNV-1a fingerprints, aliases and whole-font checksums for these vectors. The PDF module includes embedding, wrapping and pagination tests, and the CLI has new option-parsing tests. No Rust compiler was available in the creation environment, so the Rust implementation has not been compiled or executed there; the tests are supplied for local verification. The template parser assumes trusted, valid embedded font data; it is not an arbitrary untrusted-TTF parser. Font and extension redistribution rights have not been established; confirm licensing before shipping a binary or derivative implementation. No font files are included in this archive.
 
 PDF design validation: a separate reference PDF constructed using the upstream JavaScript-generated regular font for `H2T0-13BW-6ZEV-5GCR-38SG-4S2A` and the same PDF font dictionaries rendered correctly in Poppler. `pdffonts` reported an embedded, non-subset CID TrueType font, and `pdftotext` returned private-use aliases rather than the original sample text. This validates the PDF design, not compilation or runtime execution of the Rust implementation.
+
+### Verify the installed executable (0.3.0 or later)
+
+The repository-root executable, if present, is not updated by Cargo. Rebuild and invoke the actual release binary explicitly:
+
+```sh
+git pull --ff-only
+cargo build --release --locked
+./target/release/sans-ai-rust --version
+./target/release/sans-ai-rust regular document.tex . --pdf NEW.pdf --verify
+pdftotext NEW.pdf -
+```
+
+Default LaTeX output now requires an independent Poppler extraction audit even without `--verify`. The audit refuses to publish the PDF if no PUA characters belonging to this variation are extracted, or if it contains foreign BMP PUA characters. The Python helper also reopens the serialized document and checks the generated fonts' alias-only mappings and embedded font program fingerprints. The CLI reports `Extraction audit: PASS` and separate counts of private-use and other non-whitespace extracted characters. This verifies generated-font obfuscation, not whole-document confidentiality: other font families, math, imported graphics/PDFs, hyperlinks and visually readable content may still be extractable or recognized by OCR/AI. Do not use this as an access-control mechanism. Use `--searchable` only when ordinary extraction and accessibility are desired.
