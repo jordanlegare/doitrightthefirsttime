@@ -1,5 +1,5 @@
 //! LuaLaTeX backend for trusted LaTeX projects.
-//! This is a typesetting mode: normal Unicode remains readable/extractable.
+//! By default generated-font text uses private-use extraction mappings.
 use crate::{font, new_variation_code, normalize_code, CipherFont, Style};
 use std::{
     error::Error,
@@ -104,12 +104,23 @@ fn embedded_generated(
 ///
 /// Fresh variation code by default. The generated TTFs keep their original
 /// randomized outlines, but add ordinary Unicode cmap entries for LaTeX.
-/// Text remains searchable; this is NOT the plain-text PUA PDF mode.
+/// Default output remaps the generated-font text to PUA aliases and removes
+/// its ordinary Unicode cmap entries after typesetting. This does not prevent
+/// OCR, glyph analysis, or reading text from other fonts and imported content.
 /// Requires latexmk, lualatex (TeX Live 2021+), fontspec, and pdffonts.
-/// Strict verification additionally requires qpdf.
+/// Default alias mode additionally requires Python with pypdf 5.9.x and
+/// fontTools 4.x. Strict verification additionally requires qpdf.
 /// Shell escape and latexmk startup files are disabled, not a security sandbox.
 pub fn render(
     input: &Path, style: Style, variation: Option<&str>, verify: bool, verbose: bool,
+) -> Result<LatexOutput, Box<dyn Error>> {
+    render_with_mode(input, style, variation, verify, verbose, false)
+}
+
+/// Explicitly opt into ordinary searchable Unicode text when searchable is true.
+pub fn render_with_mode(
+    input: &Path, style: Style, variation: Option<&str>, verify: bool, verbose: bool,
+    searchable: bool,
 ) -> Result<LatexOutput, Box<dyn Error>> {
     let input = input.canonicalize()?;
     if !input.is_file() {
@@ -123,8 +134,15 @@ pub fn render(
     let work = Workspace::create(parent)?;
     let dir = work.0.file_name().and_then(|s| s.to_str()).ok_or("Invalid workspace name")?;
     let mut families = Vec::new();
+    let mut mapping = String::new();
     for (face, filename) in [(Style::Regular, "regular.ttf"), (Style::Sans, "sans.ttf"), (Style::Italic, "italic.ttf")] {
         let generated = CipherFont::from_code(&code, face)?;
+        if mapping.is_empty() {
+            for (&plain, &alias) in generated.aliases() {
+                use std::fmt::Write as _;
+                writeln!(&mut mapping, "{:X} {:X}", plain as u32, alias as u32)?;
+            }
+        }
         let family = format!("{}TeX", generated.family);
         let ttf = font::latex_compatible(&generated.ttf, generated.aliases(), &family, face == Style::Italic);
         fs::write(work.0.join(filename), &ttf)?;
@@ -155,14 +173,36 @@ pub fn render(
     if log.contains("Missing character:") {
         return Err("LaTeX reported missing glyphs. The existing Sans AI fonts cover a limited Latin repertoire; use another explicit font for unsupported symbols.".into());
     }
-    let output = work.0.join("driver.pdf");
-    let pdf = fs::read(&output)?;
-    if !pdf.starts_with(b"%PDF-") {
-        return Err("LuaLaTeX did not produce a valid PDF header".into());
-    }
-    let report = run(Command::new("pdffonts").arg(&output), "pdffonts", verbose)?;
+    let original = work.0.join("driver.pdf");
+    let report = run(Command::new("pdffonts").arg(&original), "pdffonts", verbose)?;
     let report = String::from_utf8_lossy(&report.stdout);
     let embedded_fonts = embedded_generated(&report, &families, verify)?;
+    let output = if searchable {
+        original
+    } else {
+        // Keep the normal Unicode document strictly inside the temporary workspace.
+        // Never fall back to publishing it if the alias pass fails.
+        let helper = work.0.join("latex_alias.py");
+        let map = work.0.join("aliases.txt");
+        let target = work.0.join("aliased.pdf");
+        fs::write(&helper, include_str!("latex_alias.py"))?;
+        fs::write(&map, mapping)?;
+        let python = std::env::var_os("SANS_AI_PYTHON").unwrap_or_else(||
+            if cfg!(windows) { "python".into() } else { "python3".into() });
+        run(Command::new(python).arg(&helper).arg(&original).arg(&target)
+            .arg(&map).args(&embedded_fonts), "PDF alias postprocessor (Python)", verbose)?;
+        let final_report = run(Command::new("pdffonts").arg(&target), "pdffonts", verbose)?;
+        let final_fonts = embedded_generated(&String::from_utf8_lossy(&final_report.stdout), &families, verify)?;
+        if final_fonts.len() != embedded_fonts.len() ||
+            !embedded_fonts.iter().all(|face| final_fonts.contains(face)) {
+            return Err("Embedded generated font set changed during alias postprocessing".into());
+        }
+        target
+    };
+    let pdf = fs::read(&output)?;
+    if !pdf.starts_with(b"%PDF-") {
+        return Err("LaTeX backend did not produce a valid PDF header".into());
+    }
     if verify {
         run(Command::new("qpdf").arg("--check").arg(&output), "qpdf", verbose)?;
     }

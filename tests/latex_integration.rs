@@ -1,6 +1,7 @@
 //! Run with cargo test --test latex_integration -- --ignored --nocapture
 //! Requires TeX Live LuaLaTeX/fontspec, latexmk, Poppler and qpdf.
 use std::{fs, path::PathBuf, process::Command};
+use sans_ai_rust::{CipherFont, Style};
 
 struct Project(PathBuf);
 impl Drop for Project {
@@ -12,9 +13,13 @@ fn project() -> Project {
     Project(path)
 }
 fn cli(project: &Project, source: &str, output: &str) -> std::process::Output {
+    cli_extra(project, source, output, &[])
+}
+fn cli_extra(project: &Project, source: &str, output: &str, extra: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_sans-ai-rust"))
         .current_dir(&project.0)
         .args(["regular", source, ".", "--pdf", output, "--verify"])
+        .args(extra)
         .output().unwrap()
 }
 fn success(result: &std::process::Output) {
@@ -23,7 +28,7 @@ fn success(result: &std::process::Output) {
 
 #[test]
 #[ignore = "requires installed LaTeX and PDF tools; run explicitly in integration CI"]
-fn structured_latex_embeds_fresh_fonts_and_preserves_text() {
+fn structured_latex_embeds_fresh_fonts_and_aliases_by_default() {
     let p = project();
     fs::write(p.0.join("child.tex"), "Included paragraph.\n").unwrap();
     fs::write(p.0.join("main document.tex"), r"\documentclass{article}
@@ -51,10 +56,55 @@ See section \ref{sec:test}.
     let text = Command::new("pdftotext").arg(p.0.join("first.pdf")).arg("-").output().unwrap();
     success(&text);
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.contains("Bonjour Québec"), "{text}");
-    assert!(text.contains("Included paragraph."), "{text}");
-    assert!(text.contains("Bold"), "{text}");
-    assert!(!text.contains("??"), "{text}");
+    assert!(text.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)), "{text}");
+    for phrase in ["Bonjour Québec", "Included paragraph.", "Bold", "Italic", "Hello"] {
+        assert!(!text.contains(phrase), "plaintext leaked: {phrase}");
+    }
+    let variation = a.lines().find_map(|line| line.strip_prefix("Variation: ")).unwrap();
+    let font = CipherFont::from_code(variation, Style::Regular).unwrap();
+    let decoded = font.decode_aliases(&text);
+    assert!(decoded.contains("Bonjour Québec"), "{decoded}");
+    assert!(decoded.contains("Included paragraph."), "{decoded}");
+    assert!(decoded.contains("Bold"), "{decoded}");
+    assert!(!decoded.contains("??"), "{decoded}");
+
+    // A fixed variation keeps the glyph geometry identical. Searchable mode
+    // is a baseline for visual regression and remains explicitly accessible.
+    success(&cli_extra(&p, "main document.tex", "searchable.pdf",
+        &["--searchable", "--variation-code", variation]));
+    let plain = Command::new("pdftotext").arg(p.0.join("searchable.pdf")).arg("-").output().unwrap();
+    success(&plain);
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain.contains("Bonjour Québec"), "{plain}");
+    assert!(plain.contains("Included paragraph."), "{plain}");
+    for (input, prefix) in [("first.pdf", "alias-render"), ("searchable.pdf", "plain-render")] {
+        let render = Command::new("pdftoppm").current_dir(&p.0)
+            .args(["-r", "96", input, prefix]).output().unwrap();
+        success(&render);
+    }
+    let mut images = 0;
+    for entry in fs::read_dir(&p.0).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(suffix) = name.strip_prefix("alias-render-") {
+            if suffix.ends_with(".ppm") {
+                assert_eq!(fs::read(entry.path()).unwrap(),
+                    fs::read(p.0.join(format!("plain-render-{suffix}"))).unwrap(),
+                    "visual regression on {suffix}");
+                images += 1;
+            }
+        }
+    }
+    assert!(images > 0, "no rendered pages compared");
+
+    // A broken helper must fail closed rather than publish the Unicode PDF.
+    let failed = Command::new(env!("CARGO_BIN_EXE_sans-ai-rust"))
+        .current_dir(&p.0)
+        .env("SANS_AI_PYTHON", p.0.join("nonexistent-python"))
+        .args(["regular", "main document.tex", ".", "--pdf", "fail-closed.pdf"])
+        .output().unwrap();
+    assert!(!failed.status.success());
+    assert!(!p.0.join("fail-closed.pdf").exists());
     assert!(!cli(&p, "main document.tex", "first.pdf").status.success());
     fs::write(p.0.join("broken.tex"), r"\documentclass{article}\begin{document}\UndefinedCommand\end{document}").unwrap();
     assert!(!cli(&p, "broken.tex", "broken.pdf").status.success());

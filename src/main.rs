@@ -29,6 +29,7 @@ OPTIONS:
     --latex             Compile a LaTeX document using fresh generated TTFs.
                         Automatically selected for .tex inputs; requires --pdf.
     --all-styles        Accepted in LaTeX mode; all three faces are always generated.
+    --searchable        LaTeX: opt into ordinary searchable text (default: PUA aliases).
     --verify            LaTeX: require qpdf structural check and all fonts embedded.
     --verbose           LaTeX: print compiler and verification diagnostics.
     --output-text FILE  Also save encoded text to FILE (relative to OUTPUT_DIR).
@@ -61,7 +62,8 @@ NOTES:
     are required at runtime. A variation code plus the same style recreates
     the font and aliases, but perturbation is randomized on each encoding.
     Plain-text input is limited to 100,000 UTF-16 code units.
-    LaTeX mode preserves normal Unicode and does not obfuscate extracted text. Unsupported characters can
+    LaTeX mode defaults to PUA extraction aliases for generated fonts.
+    This does not prevent OCR or visual AI recognition. Unsupported characters can
     remain readable when passed through; keep the original text separately.
     This is text obfuscation, not encryption or guaranteed OCR resistance.
 
@@ -83,6 +85,7 @@ struct Config {
     pdf: Option<PathBuf>,
     output_text: Option<PathBuf>,
     latex: bool,
+    searchable: bool,
     verify: bool,
     verbose: bool,
 }
@@ -105,6 +108,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     let mut pdf = None;
     let mut output_text = None;
     let mut latex = false;
+    let mut searchable = false;
     let mut verify = false;
     let mut verbose = false;
     let mut all_styles = false;
@@ -115,6 +119,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
                 Some("-V" | "--version") => return Ok(Command::Version),
                 Some("--") => { options = false; continue; }
                 Some("--latex") => { latex = true; continue; }
+                Some("--searchable") => { searchable = true; continue; }
                 Some("--verify") => { verify = true; continue; }
                 Some("--verbose") => { verbose = true; continue; }
                 Some("--all-styles") => { all_styles = true; continue; }
@@ -174,13 +179,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
         if reuse_font.is_some() || output_text.is_some() || allow_unsupported {
             return Err("LaTeX mode does not support --reuse-font, --output-text or --allow-unsupported".into());
         }
-    } else if verify || verbose || all_styles {
-        return Err("--verify, --verbose and --all-styles require LaTeX input".into());
+    } else if verify || verbose || all_styles || searchable {
+        return Err("--verify, --verbose, --all-styles and --searchable require LaTeX input".into());
     }
     if pdf.is_some() && allow_unsupported { return Err("PDF mode cannot render unsupported characters; remove --allow-unsupported".into()); }
     if output_text.is_some() && pdf.is_none() && reuse_font.is_none() { return Err("--output-text requires --pdf or --reuse-font".into()); }
     if pdf.is_some() { perturb = false; }
-    Ok(Command::Encode(Config { style, input, output, variation, perturb, allow_unsupported, reuse_font, pdf, output_text, latex, verify, verbose }))
+    Ok(Command::Encode(Config { style, input, output, variation, perturb, allow_unsupported, reuse_font, pdf, output_text, latex, searchable, verify, verbose }))
 }
 
 fn encode(config: Config) -> Result<(), Box<dyn Error>> {
@@ -190,8 +195,8 @@ fn encode(config: Config) -> Result<(), Box<dyn Error>> {
             return Err(format!("Output already exists: {}", pdf_path.display()).into());
         }
         fs::create_dir_all(&config.output)?;
-        let result = sans_ai_rust::latex::render(
-            &config.input, config.style, config.variation.as_deref(), config.verify, config.verbose,
+        let result = sans_ai_rust::latex::render_with_mode(
+            &config.input, config.style, config.variation.as_deref(), config.verify, config.verbose, config.searchable,
         )?;
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&pdf_path)?;
         if let Err(e) = file.write_all(&result.pdf).and_then(|_| file.sync_all()) {
@@ -202,6 +207,7 @@ fn encode(config: Config) -> Result<(), Box<dyn Error>> {
         println!("PDF: {}", pdf_path.display());
         println!("Variation: {}", result.variation);
         println!("Embedded generated fonts: {}", result.embedded_fonts.join(", "));
+        println!("Extraction mode: {}", if config.searchable { "searchable Unicode" } else { "PUA aliases (generated fonts)" });
         return Ok(());
     }
     let text = fs::read_to_string(&config.input)?;
@@ -289,16 +295,16 @@ mod tests {
     #[test]
     fn defaults_and_legacy_syntax() {
         assert_eq!(parse(&["sans", "in.txt", "out"]), Ok(Command::Encode(Config {
-            style: Style::Sans, input: "in.txt".into(), output: "out".into(), variation: None, perturb: true, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None, latex: false, verify: false, verbose: false,
+            style: Style::Sans, input: "in.txt".into(), output: "out".into(), variation: None, perturb: true, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None, latex: false, searchable: false, verify: false, verbose: false,
         })));
         assert_eq!(parse(&["regular", "in.txt", "out", CODE, "--no-perturb"]), Ok(Command::Encode(Config {
-            style: Style::Regular, input: "in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None, latex: false, verify: false, verbose: false,
+            style: Style::Regular, input: "in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: false, reuse_font: None, pdf: None, output_text: None, latex: false, searchable: false, verify: false, verbose: false,
         })));
     }
     #[test]
     fn named_options_and_end_marker() {
         assert_eq!(parse(&["--allow-unsupported", "--variation-code", CODE, "italic", "--no-perturb", "--", "-in.txt", "out"]), Ok(Command::Encode(Config {
-            style: Style::Italic, input: "-in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: true, reuse_font: None, pdf: None, output_text: None, latex: false, verify: false, verbose: false,
+            style: Style::Italic, input: "-in.txt".into(), output: "out".into(), variation: Some(CODE.into()), perturb: false, allow_unsupported: true, reuse_font: None, pdf: None, output_text: None, latex: false, searchable: false, verify: false, verbose: false,
         })));
     }
     #[test]
@@ -314,7 +320,10 @@ mod tests {
     #[test]
     fn latex_routing_and_options() {
         let Command::Encode(config) = parse(&["regular", "doc.TEX", "out", "--pdf", "doc.pdf", "--verify", "--verbose", "--all-styles"]).unwrap() else { panic!("expected encode") };
-        assert!(config.latex && config.verify && config.verbose && !config.perturb);
+        assert!(config.latex && config.verify && config.verbose && !config.perturb && !config.searchable);
+        let Command::Encode(searchable) = parse(&["regular", "doc.tex", "out", "--pdf", "doc.pdf", "--searchable"]).unwrap() else { panic!("expected encode") };
+        assert!(searchable.searchable);
+        assert!(parse(&["regular", "doc.txt", "out", "--searchable"]).is_err());
         let Command::Encode(explicit) = parse(&["sans", "source", "out", "--latex", "--pdf", "doc.pdf"]).unwrap() else { panic!("expected encode") };
         assert!(explicit.latex);
         assert!(parse(&["regular", "doc.tex", "out"]).is_err());

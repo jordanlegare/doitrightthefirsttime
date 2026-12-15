@@ -43,6 +43,7 @@ OPTIONS:
                         PDF mode disables bidi/zero-width perturbation.
     --latex             Explicit LaTeX mode (automatically selected for .tex).
     --all-styles        LaTeX: generate all three existing faces (default).
+    --searchable        LaTeX: opt into searchable Unicode text (PUA aliases by default).
     --verify            LaTeX: qpdf check and require all fonts embedded.
     --verbose           LaTeX: print compiler and verification diagnostics.
     --output-text FILE  Also save encoded text to FILE (relative to OUTPUT_DIR).
@@ -123,14 +124,22 @@ On Debian/Ubuntu:
 
 ```sh
 sudo apt install texlive-luatex texlive-latex-extra texlive-fonts-recommended \
-    latexmk biber poppler-utils qpdf
+    latexmk biber poppler-utils qpdf python3 python3-venv
+python3 -m venv .venv-latex
+. .venv-latex/bin/activate
+python -m pip install -r requirements-latex.txt
+export SANS_AI_PYTHON="$VIRTUAL_ENV/bin/python"
 cargo build --release
 ```
 
 On Windows install a current TeX Live or MiKTeX distribution with LuaLaTeX,
 fontspec and latexmk (and Perl if required), Poppler's pdffonts, and qpdf.
 Ensure the executables are available on PATH. The generated TTFs are loaded
-by filename; system font installation is not required.
+by filename; system font installation is not required. For default alias mode,
+install Python 3 and run `python -m pip install -r requirements-latex.txt`.
+Set `SANS_AI_PYTHON` to the full interpreter path if necessary. The program
+uses `python3` by default on Unix and `python` on Windows. `--searchable`
+requires no Python packages.
 
 ```sh
 # Auto-detect .tex (case-insensitive), generate new font variation.
@@ -139,6 +148,9 @@ by filename; system font installation is not required.
 # Equivalent explicit mode, with stricter validation.
 ./target/release/sans-ai-rust regular document.tex output \
     --latex --all-styles --verify --verbose --pdf report.pdf
+
+# Explicitly opt into readable text extraction (no alias postprocessing).
+./target/release/sans-ai-rust regular document.tex output --searchable --pdf accessible.pdf
 
 # Select a different default text face, or reproduce a variation.
 ./target/release/sans-ai-rust sans document.tex output --pdf sans.pdf
@@ -173,13 +185,31 @@ complete font. Font names are checked using pdffonts before writing the final
 PDF. With --verify, qpdf must also pass its structural check and every listed
 font must be embedded. --verbose prints compiler and verification diagnostics.
 
-**Important distinction:** LaTeX output retains ordinary searchable Unicode
-text, including bookmarks and other metadata. It is a typography-preserving
-mode, not the PUA extraction behavior of the native plain-text PDF renderer.
-The limited glyph repertoire is unchanged; missing characters are errors
-rather than silent missing glyphs. Use an explicit appropriate font for
-unsupported scripts, special symbols or other typography. Additional explicit
-fonts and imported PDFs can also appear in the PDF.
+**Default output:** after LuaLaTeX has finished typesetting, the embedded
+generated fonts' PDF ToUnicode maps are rewritten to the same variation's
+private-use aliases as native text PDF mode. Their embedded TrueType cmap
+tables are also filtered to those aliases and spaces. Character IDs, glyph
+outlines, positioning and page geometry are retained. Common alternative
+text properties and document metadata are removed; outline labels become
+generic section names while destinations remain. Interactive forms and
+embedded files are rejected in default mode. The intermediate searchable PDF
+is never published if the alias pass fails. Python and the pinned package
+ranges in requirements-latex.txt are required for this pass.
+
+Use `--searchable` to retain normal Unicode extraction, accessible text
+properties, bookmarks and metadata. The default intentionally reduces
+copy/paste, search and accessibility. It is **obfuscation, not encryption or
+a guarantee against AI, OCR or reverse engineering**. Visually readable
+content remains readable to image-capable systems. Mathematical and
+monospace fonts, explicit fallback fonts, imported graphics/PDFs, hyperlink
+URLs and other non-generated content are outside the generated-font alias
+coverage and may remain extractable. The original 319-character repertoire
+is unchanged. Missing characters are errors rather than silent missing
+glyphs. Use `pdftotext OUTPUT.pdf -` to inspect actual extraction results.
+
+The Rust library's `latex::render` defaults to alias mode; callers wanting
+searchable output can call `latex::render_with_mode` with its final
+`searchable` argument set to true.
 
 Compilation uses a uniquely named temporary directory under the source
 project directory (which must be writable). Generated fonts, staged source,
@@ -206,7 +236,9 @@ The first command includes cmap equivalence, glyph/metric preservation, font
 checksums, CLI routing and verification parser tests, plus the existing golden
 cipher tests. The second requires all external tools and exercises actual
 LuaLaTeX compilation, included files, equations, tables, cross-references,
-font embedding, fresh variation, output collision protection and failure cleanup.
+font embedding, fresh variation, default alias extraction, variation-based
+decoding, explicit searchable mode, page-render equality, fail-closed behavior,
+output collision protection and failure cleanup.
 
 ## Algorithm
 
