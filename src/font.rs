@@ -171,6 +171,99 @@ fn latex_names(original: &[u8], family: &str, italic: bool) -> Vec<u8> {
     result
 }
 
+/// Remove ordinary Unicode cmap entries from a LuaTeX-embedded generated
+/// TrueType subset. The input may have a different table directory, but
+/// glyph IDs, metrics, outlines and font identity must remain unchanged.
+pub(crate) fn latex_alias_only(
+    bytes: &[u8], aliases: &BTreeMap<char, char>,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let bad = |message: &str| Error::new(ErrorKind::InvalidData, message.to_owned());
+    if bytes.len() < 12 || u32at(bytes, 0) != 0x10000 {
+        return Err(bad("Expected embedded TrueType font"));
+    }
+    let count = u16at(bytes, 4) as usize;
+    if count == 0 || 12 + count * 16 > bytes.len() {
+        return Err(bad("Invalid embedded TrueType table directory"));
+    }
+    let mut tables = Tables::new();
+    for i in 0..count {
+        let p = 12 + 16*i;
+        let tag: [u8;4] = bytes[p..p+4].try_into().unwrap();
+        let offset = u32at(bytes,p+8) as usize;
+        let size = u32at(bytes,p+12) as usize;
+        let end = offset.checked_add(size).ok_or_else(|| bad("TrueType table size overflow"))?;
+        let data = bytes.get(offset..end).ok_or_else(|| bad("Truncated TrueType table"))?;
+        if tables.insert(tag,data.to_vec()).is_some() {
+            return Err(bad("Duplicate TrueType table"));
+        }
+    }
+    for (tag, min) in [(b"head",54), (b"maxp",6), (b"OS/2",68),
+                       (b"hhea",36), (b"hmtx",4), (b"cmap",4),
+                       (b"loca",2), (b"glyf",0), (b"name",6)] {
+        if tables.get(tag).is_none_or(|v| v.len() < min) {
+            return Err(bad("Missing or truncated required TrueType table"));
+        }
+    }
+    let glyph_count = u16at(&tables[b"maxp"],4) as u32;
+    let original = &tables[b"cmap"];
+    let n = u16at(original,2) as usize;
+    if 4 + 8*n > original.len() { return Err(bad("Invalid cmap directory")); }
+    let mut mappings = None;
+    for i in 0..n {
+        let start = u32at(original,8+8*i) as usize;
+        let sub = original.get(start..).ok_or_else(|| bad("Invalid cmap subtable offset"))?;
+        if sub.len() < 2 { return Err(bad("Truncated cmap subtable")); }
+        if u16at(sub,0) != 12 { continue; }
+        if sub.len() < 16 { return Err(bad("Truncated format-12 cmap")); }
+        let length = u32at(sub,4) as usize;
+        let groups = u32at(sub,12) as usize;
+        if length < 16 || length > sub.len() || groups > (length-16)/12 {
+            return Err(bad("Invalid format-12 cmap length"));
+        }
+        let mut map = BTreeMap::new();
+        for j in 0..groups {
+            let p = 16 + 12*j;
+            let lo = u32at(sub,p);
+            let hi = u32at(sub,p+4);
+            let gid = u32at(sub,p+8);
+            if hi < lo || hi > 0x10ffff || gid.checked_add(hi-lo).is_none_or(|g| g >= glyph_count) {
+                return Err(bad("Invalid format-12 cmap range"));
+            }
+            for cp in lo..=hi {
+                if map.insert(cp,gid+cp-lo).is_some() { return Err(bad("Overlapping cmap ranges")); }
+            }
+        }
+        if let Some(previous) = &mappings {
+            if previous != &map { return Err(bad("Conflicting Unicode cmap subtables")); }
+        } else { mappings = Some(map); }
+    }
+    let original = mappings.ok_or_else(|| bad("Generated font has no format-12 cmap"))?;
+    for (&plain,&alias) in aliases {
+        if let Some(gid) = original.get(&(plain as u32)) {
+            if original.get(&(alias as u32)) != Some(gid) {
+                return Err(bad("Generated font Unicode and PUA glyph indices disagree"));
+            }
+        }
+    }
+    let allowed: std::collections::BTreeSet<_> = aliases.values().map(|&c| c as u32).collect();
+    let pairs: Vec<_> = original.into_iter().filter(|(cp,_)| *cp == 32 || *cp == 160 || allowed.contains(cp)).collect();
+    if !pairs.iter().any(|(cp,_)| allowed.contains(cp)) {
+        return Err(bad("Embedded font has no matching PUA glyph mappings"));
+    }
+    tables.insert(*b"cmap", cmap(&pairs));
+    let os2 = tables.get_mut(b"OS/2").unwrap();
+    w16(os2,64,pairs.first().unwrap().0 as i32);
+    w16(os2,66,pairs.last().unwrap().0 as i32);
+    if let Some(post) = tables.get_mut(b"post") {
+        if post.len() < 32 { return Err(bad("Truncated post table")); }
+        post.truncate(32);
+        w32(post,0,0x00030000);
+    }
+    w32(tables.get_mut(b"head").unwrap(),8,0);
+    Ok(sfnt(tables))
+}
+
 #[cfg(test)]
 mod latex_tests {
     use super::*;
@@ -201,6 +294,27 @@ mod latex_tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn alias_only_subset_preserves_glyphs_and_removes_plaintext() {
+        for style in [Style::Regular, Style::Sans, Style::Italic] {
+            let font = CipherFont::from_code("0123-4567-89AB-CDEF-GHJK-MNPQ", style).unwrap();
+            let compatible = latex_compatible(&font.ttf, font.aliases(), &font.family, style == Style::Italic);
+            let filtered = latex_alias_only(&compatible, font.aliases()).unwrap();
+            for (&plain,&alias) in font.aliases() {
+                assert_eq!(glyph(&filtered, alias), glyph(&compatible, alias));
+                assert_eq!(glyph(&filtered, plain), None);
+            }
+            for tag in [b"glyf", b"loca", b"hmtx"] {
+                let (a,n) = directory(&compatible,tag);
+                let (b,m) = directory(&filtered,tag);
+                assert_eq!(&compatible[a..a+n], &filtered[b..b+m]);
+            }
+            assert_eq!(checksum(&filtered),0xB1B0AFBA);
+            assert_eq!(latex_alias_only(&filtered,font.aliases()).unwrap(),filtered);
+            assert!(latex_alias_only(&compatible[..100],font.aliases()).is_err());
+        }
     }
 
     #[test]
